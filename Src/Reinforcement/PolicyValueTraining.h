@@ -3,6 +3,7 @@
 
 #include "Reinforcement/PolicyValueInference.h"
 #include "Optimizer/Optimizer.h"
+#include "Models/GraphModel.h"
 
 namespace elman::policy {
 enum class Objective { Visits, Imitation, Reinforce };
@@ -20,5 +21,6 @@ struct UpdateResult {
 
 UpdateResult train_batch(Model& model, Optimizer& optimizer,
                          const std::vector<Sample>& samples, int batch_size,
-                         Objective objective, std::mt19937& random, bool preselected = false);
+                         Objective objective, std::mt19937& random, bool preselected = false,
+                         GraphModel* loss_graph = nullptr);
 }  // namespace elman::policy

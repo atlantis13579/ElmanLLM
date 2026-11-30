@@ -71,9 +71,20 @@ int run(int argc, char** argv) {
     if (command == "generate") return elman::generate_command(argc, argv);
     if (command == "sample") return elman::sample_command(argc, argv);
     if (command == "robotics-ppo-client") {
-      if (argc != 4 || std::string_view(argv[2]) != "--port")
-        throw std::invalid_argument("Use robotics-ppo-client --port PORT");
-      return elman::robotics_ppo_client(std::stoi(argv[3]));
+      int port = 0;
+      std::string model, loss, backend = "cuda";
+      for (int i = 2; i < argc; i += 2) {
+        if (i + 1 >= argc) throw std::invalid_argument("Missing robotics PPO option value");
+        const std::string option = argv[i];
+        if (option == "--port") port = std::stoi(argv[i + 1]);
+        else if (option == "--model") model = argv[i + 1];
+        else if (option == "--loss") loss = argv[i + 1];
+        else if (option == "--backend") backend = argv[i + 1];
+        else throw std::invalid_argument("Unknown robotics PPO option: " + option);
+      }
+      if (port <= 0 || model.empty() || loss.empty())
+        throw std::invalid_argument("Use robotics-ppo-client --port PORT --model MODEL.graph --loss LOSS.graph [--backend cuda|cpu|metal]");
+      return elman::robotics_ppo_client(port, model, loss, backend);
     }
     if (command == "infer-tensors") return elman::infer_tensors_command(argc, argv);
     if (command == "diffusion") return elman::diffusion_command(argc, argv);

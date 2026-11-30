@@ -1,0 +1,16 @@
+// ElmanGraph model source.
+
+const input_features = 10;
+const classes = 1;
+
+model(name = "LinearRegression",
+      architecture = "linear_regression",
+      task = "regression",
+      output_features = classes);
+
+function main(input : Tensor([-1, input_features], dtype = Float32))
+    -> (output : Tensor([-1, classes], dtype = Float32))
+{
+    network = Linear(input, in_features = input_features, out_features = classes);
+    return network;
+}

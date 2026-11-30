@@ -1,0 +1,506 @@
+// ElmanGraph native operator declarations. Embedded by CMake; no runtime file dependency.
+// Tensor dimension strings describe native shape contracts; native kernels enforce them.
+// Configuration arguments after * are keyword-only. auto uses the native computed default.
+
+extern function BatchNorm2d(input: Tensor(["N", "config.channels", "H", "W"]), *, channels: int, epsilon: float = 1e-05, momentum: float = 0.1)
+    -> (output: Tensor(["N", "config.channels", "H", "W"]));
+
+// Native dtype-specific paths may accept unbatched CHW input and return unbatched CHW output; the displayed contract is the common NCHW form.
+extern function Conv2d(input: Tensor(["N", "config.in_channels", "H", "W"]), *, in_channels: int, out_channels: int, kernel_size: int, stride: int = 1, padding: int = 0, bias: bool = true)
+    -> (output: Tensor(["N", "config.out_channels", "floor((H + 2*padding - kernel_size)/stride) + 1", "floor((W + 2*padding - kernel_size)/stride) + 1"]));
+
+extern function Dropout(input: Tensor(["...dims"]), *, probability: float = 0.5)
+    -> (output: Tensor(["...dims"]));
+
+// config.channels % config.groups == 0.
+extern function GroupNorm(input: Tensor(["N", "config.channels", "...spatial"]), *, channels: int, groups: int, epsilon: float = 1e-05)
+    -> (output: Tensor(["N", "config.channels", "...spatial"]));
+
+extern function LayerNorm(input: Tensor(["...batch", "config.features"]), *, features: int, epsilon: float = 1e-05)
+    -> (output: Tensor(["...batch", "config.features"]));
+
+extern function Linear(input: Tensor(["...batch", "config.in_features"]), *, in_features: int, out_features: int, bias: bool = true)
+    -> (output: Tensor(["...batch", "config.out_features"]));
+
+extern function Parameter(*, shape: array, initializer: str = "normal", mean: float = 0, stddev: float = 0.02)
+    -> (output: Tensor(["...config.shape"]));
+
+extern function ReLU(input: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+extern function abs(x: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+// broadcast_dims = broadcast(A, B).
+extern function add(a: Tensor(["...A"]), b: Tensor(["...B"]))
+    -> (output: Tensor(["...broadcast_dims"]));
+
+extern function add_scalar(a: Tensor(["...dims"]), *, b: float)
+    -> (output: Tensor(["...dims"]));
+
+// c must broadcast to [M,K] without expanding it.
+extern function addmm(c: Tensor(["...C"]), a: Tensor(["M", "N"]), b: Tensor(["N", "K"]), *, beta: float = 1, alpha: float = 1)
+    -> (output: Tensor(["M", "K"]));
+
+// before/after surround the normalized config.dim axis.
+// The primary output shape applies when config.keepdim is false; the alternative retains a size-one axis when true.
+// A scalar input [] remains [] for config.dim = 0 or -1, including when retaining axes.
+extern function amax(x: Tensor(["...before", "D", "...after"]), *, dim: int = -1, keepdim: bool = false)
+    -> (output: Tensor(["...before", "...after"]));
+
+// before/after surround the normalized config.dim axis.
+// The primary output shape applies when config.keepdim is false; the alternative retains a size-one axis when true.
+// A scalar input [] remains [] for config.dim = 0 or -1, including when retaining axes.
+extern function amin(x: Tensor(["...before", "D", "...after"]), *, dim: int = -1, keepdim: bool = false)
+    -> (output: Tensor(["...before", "...after"]));
+
+extern function angle(x: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+// config.dim addresses an existing input axis.
+extern function argsort(x: Tensor(["...dims"]), *, dim: int = -1, descending: bool = false)
+    -> (output: Tensor(["...dims"]));
+
+// mask broadcasts to scores without expanding the score shape.
+extern function attention_softmax(scores: Tensor(["...score_dims"]), mask: Tensor(["...mask_dims"]), *, divisor: float = 1, dim: int = -1)
+    -> (output: Tensor(["...score_dims"]));
+
+// effective_stride is config.stride, or config.kernel when stride is 0.
+// Native dtype-specific paths may accept unbatched CHW input and return unbatched CHW output; the displayed contract is the common NCHW form.
+extern function avg_pool2d(x: Tensor(["N", "C", "H", "W"]), *, kernel: int, stride: int = 0, padding: int = 0)
+    -> (output: Tensor(["N", "C", "floor((H + 2*padding - kernel)/effective_stride) + 1", "floor((W + 2*padding - kernel)/effective_stride) + 1"]));
+
+extern function batch_norm(x: Tensor(["N", "C", "...spatial"]), weight: Tensor(["C"]), bias: Tensor(["C"]), *, eps: float = 1e-05)
+    -> (output: Tensor(["N", "C", "...spatial"]));
+
+extern function bmm(a: Tensor(["B", "M", "N"]), b: Tensor(["B", "N", "K"]))
+    -> (output: Tensor(["B", "M", "K"]));
+
+extern function cast(x: Tensor(["...dims"]), *, dtype: str)
+    -> (output: Tensor(["...dims"]));
+
+// Omitted state is zero initialized.
+extern function causal_depthwise_conv1d(input: Tensor(["B", "T", "C"]), weight: Tensor(["C", "K"]), state: Tensor(["B", "K - 1", "C"]) = none)
+    -> (values: Tensor(["B", "T", "C"]), state: Tensor(["B", "K - 1", "C"]));
+
+extern function causal_mask(input: Tensor(["...dims"]), *, axis: int = 1)
+    -> (output: Tensor([1, 1, "input.shape[config.axis]", "input.shape[config.axis]"]));
+
+// broadcast_dims = broadcast(A, B).
+extern function complex(real: Tensor(["...A"]), imaginary: Tensor(["...B"]))
+    -> (output: Tensor(["...broadcast_dims"]));
+
+// Each variadic input has equal rank and equal extents outside config.dim; output sums extents on config.dim.
+// D_i is input i extent at config.dim; all before/after dimensions match across inputs.
+extern function concat(inputs: Tensor(["...before", "D_i", "...after"])..., *, dim: int)
+    -> (output: Tensor(["...before", "sum(D_i)", "...after"]));
+
+extern function conj(x: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+extern function constant(*, shape: array, dtype: str = "float32", values: array)
+    -> (output: Tensor(["...config.shape"]));
+
+// config.offset + product(config.shape) <= numel(x); shape dimensions are explicit.
+extern function contiguous_view(x: Tensor(["...dims"]), *, shape: array, offset: int = 0)
+    -> (output: Tensor(["...config.shape"]));
+
+extern function conv1d(input: Tensor(["N", "Cin", "L"]), weight: Tensor(["Cout", "Cin", "K"]), bias: Tensor(["Cout"]) = none, *, stride: int = 1, padding: int = 0, dilation: int = 1)
+    -> (output: Tensor(["N", "Cout", "floor((L + 2*padding - dilation*(K-1) - 1)/stride) + 1"]));
+
+// stride and padding come from config; native convolution has one group and unit dilation.
+// Native dtype-specific paths may accept unbatched CHW input and return unbatched CHW output; the displayed contract is the common NCHW form.
+extern function conv2d(x: Tensor(["N", "Cin", "H", "W"]), weight: Tensor(["Cout", "Cin", "Kh", "Kw"]), bias: Tensor(["Cout"]), *, stride: int = 1, padding: int = 0)
+    -> (output: Tensor(["N", "Cout", "floor((H + 2*padding - Kh)/stride) + 1", "floor((W + 2*padding - Kw)/stride) + 1"]));
+
+// stride and padding come from config; native convolution has one group and unit dilation.
+// Native dtype-specific paths may accept unbatched CHW input and return unbatched CHW output; the displayed contract is the common NCHW form.
+extern function conv2d_with_channel_bias(input: Tensor(["N", "Cin", "H", "W"]), weight: Tensor(["Cout", "Cin", "Kh", "Kw"]), bias: Tensor(["Cout"]), *, stride: int, padding: int)
+    -> (output: Tensor(["N", "Cout", "floor((H + 2*padding - Kh)/stride) + 1", "floor((W + 2*padding - Kw)/stride) + 1"]));
+
+extern function cos(x: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+// product(target_dims) == product(examples); logits rank >= 2.
+extern function cross_entropy(logits: Tensor(["...examples", "C"]), targets: Tensor(["...target_dims"]))
+    -> (output: Tensor([]));
+
+// config.dim addresses an existing input axis.
+extern function cumsum(x: Tensor(["...dims"]), *, dim: int = -1)
+    -> (output: Tensor(["...dims"]));
+
+// broadcast_dims = broadcast(A, B).
+extern function div(a: Tensor(["...A"]), b: Tensor(["...B"]))
+    -> (output: Tensor(["...broadcast_dims"]));
+
+extern function div_scalar(a: Tensor(["...dims"]), *, b: float)
+    -> (output: Tensor(["...dims"]));
+
+extern function dropout(x: Tensor(["...dims"]), *, probability: float)
+    -> (output: Tensor(["...dims"]));
+
+extern function embedding(ids: Tensor(["...ids"]), weight: Tensor(["V", "D"]))
+    -> (output: Tensor(["...ids", "D"]));
+
+// broadcast_dims = broadcast(A, B).
+extern function eq(a: Tensor(["...A"]), b: Tensor(["...B"]))
+    -> (output: Tensor(["...broadcast_dims"]));
+
+extern function exact_gelu(value: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+extern function exp(x: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+// Only singleton dimensions can be broadcast to larger extents.
+extern function expand(x: Tensor(["...dims"]), *, shape: array)
+    -> (output: Tensor(["...config.shape"]));
+
+extern function flatten(input: Tensor(["...dims"]), *, axis: int = 1)
+    -> (output: Tensor(["product(input.shape[:axis])", "product(input.shape[axis:])"]));
+
+// Bt is 1 or B.
+extern function flux2.apply_rotary(heads: Tensor(["B", "H", "L", 128]), table: Tensor(["Bt", "L", 128]))
+    -> (output: Tensor(["B", "H", "L", 128]));
+
+extern function flux2.attention(query: Tensor(["B", "H", "Q", 128]), key: Tensor(["B", "H", "K", 128]), value: Tensor(["B", "H", "K", 128]))
+    -> (output: Tensor(["B", "H", "Q", 128]));
+
+// S is 1 or L.
+extern function flux2.modulate(x: Tensor(["B", "L", "D"]), shift: Tensor(["B", "S", "D"]), scale: Tensor(["B", "S", "D"]))
+    -> (output: Tensor(["B", "L", "D"]));
+
+// C is 32 (mean) or 64 (posterior moments).
+extern function flux2.pack_latents(posterior: Tensor(["B", "C", "2*H", "2*W"]), mean: Tensor([128]), variance: Tensor([128]))
+    -> (output: Tensor(["B", 128, "H", "W"]));
+
+extern function flux2.rotary_table(ids: Tensor(["B", "L", 4]))
+    -> (output: Tensor(["B", "L", 128]));
+
+extern function flux2.timestep_embedding(times: Tensor(["B"]))
+    -> (output: Tensor(["B", 256]));
+
+extern function flux2.unpack_latents(packed: Tensor(["B", 128, "H", "W"]), mean: Tensor([128]), variance: Tensor([128]))
+    -> (output: Tensor(["B", 32, "2*H", "2*W"]));
+
+// Hv % Hk == 0; recurrent state is Float32; omitted state is zero initialized.
+extern function gated_delta_rule(query: Tensor(["B", "T", "Hk", "Dk"]), key: Tensor(["B", "T", "Hk", "Dk"]), value: Tensor(["B", "T", "Hv", "Dv"]), log_decay: Tensor(["B", "T", "Hv"]), beta: Tensor(["B", "T", "Hv"]), state: Tensor(["B", "Hv", "Dk", "Dv"]) = none)
+    -> (values: Tensor(["B", "T", "Hv", "Dv"]), state: Tensor(["B", "Hv", "Dk", "Dv"]));
+
+// indices has the same rank as x; non-gather extents cannot exceed x.
+extern function gather(x: Tensor(["...dims"]), indices: Tensor(["...index_dims"]), *, dim: int)
+    -> (output: Tensor(["...index_dims"]));
+
+// broadcast_dims = broadcast(A, B).
+extern function ge(a: Tensor(["...A"]), b: Tensor(["...B"]))
+    -> (output: Tensor(["...broadcast_dims"]));
+
+extern function gelu(x: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+// C % config.groups == 0; rank >= 2.
+extern function group_norm(x: Tensor(["N", "C", "...spatial"]), weight: Tensor(["C"]), bias: Tensor(["C"]), *, groups: int, eps: float = 1e-05)
+    -> (output: Tensor(["N", "C", "...spatial"]));
+
+// broadcast_dims = broadcast(A, B).
+extern function gt(a: Tensor(["...A"]), b: Tensor(["...B"]))
+    -> (output: Tensor(["...broadcast_dims"]));
+
+extern function identity(input: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+extern function imag(x: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+extern function image_tokens(image: Tensor(["B", "C", "H", "W"]))
+    -> (output: Tensor(["B", "H * W", "C"]));
+
+// before/after are the dimensions before/after the normalized config.dim axis; D is its extent.
+extern function index_copy(x: Tensor(["...before", "D", "...after"]), indices: Tensor(["I"]), source: Tensor(["...before", "I", "...after"]), *, dim: int)
+    -> (output: Tensor(["...before", "D", "...after"]));
+
+// before/after are the dimensions before/after the normalized config.dim axis; D is its extent.
+extern function index_select(x: Tensor(["...before", "D", "...after"]), indices: Tensor(["I"]), *, dim: int)
+    -> (output: Tensor(["...before", "I", "...after"]));
+
+extern function layer_norm(x: Tensor(["...batch", "D"]), weight: Tensor(["D"]), bias: Tensor(["D"]), *, eps: float = 1e-05)
+    -> (output: Tensor(["...batch", "D"]));
+
+// broadcast_dims = broadcast(A, B).
+extern function le(a: Tensor(["...A"]), b: Tensor(["...B"]))
+    -> (output: Tensor(["...broadcast_dims"]));
+
+extern function leaky_relu(x: Tensor(["...dims"]), *, slope: float = 0.01)
+    -> (output: Tensor(["...dims"]));
+
+// Bias may also be a scalar [].
+extern function linear(input: Tensor(["...batch", "I"]), weight: Tensor(["O", "I"]), bias: Tensor(["O"]) = none)
+    -> (output: Tensor(["...batch", "O"]));
+
+extern function log(x: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+// config.dim addresses an existing input axis.
+extern function log_softmax(x: Tensor(["...dims"]), *, dim: int = -1)
+    -> (output: Tensor(["...dims"]));
+
+// broadcast_dims = broadcast(A, B).
+extern function logical_and(a: Tensor(["...A"]), b: Tensor(["...B"]))
+    -> (output: Tensor(["...broadcast_dims"]));
+
+extern function logical_not(x: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+// broadcast_dims = broadcast(A, B).
+extern function logical_or(a: Tensor(["...A"]), b: Tensor(["...B"]))
+    -> (output: Tensor(["...broadcast_dims"]));
+
+// broadcast_dims = broadcast(A, B).
+extern function lt(a: Tensor(["...A"]), b: Tensor(["...B"]))
+    -> (output: Tensor(["...broadcast_dims"]));
+
+// batch = broadcast(batch_a, batch_b); empty batch prefixes give [M,N] x [N,K] -> [M,K].
+// [N] x [...batch_b,N,K] -> [...batch_b,K]; [...batch_a,M,N] x [N] -> [...batch_a,M]; [N] x [N] -> [].
+extern function matmul(a: Tensor(["...batch_a", "M", "N"]), b: Tensor(["...batch_b", "N", "K"]))
+    -> (output: Tensor(["...batch", "M", "K"]));
+
+// batch = broadcast(batch_a, batch_b); [M,N] x [K,N]^T -> [M,K]. Both operands have rank >= 2.
+extern function matmul_transposed(a: Tensor(["...batch_a", "M", "N"]), b: Tensor(["...batch_b", "K", "N"]))
+    -> (output: Tensor(["...batch", "M", "K"]));
+
+// before/after surround the normalized config.dim axis.
+// The primary output shape applies when config.keepdim is false; the alternative retains a size-one axis when true.
+// A scalar input [] remains [] for config.dim = 0 or -1, including when retaining axes.
+extern function max(x: Tensor(["...before", "D", "...after"]), *, dim: int = -1, keepdim: bool = false)
+    -> (output: Tensor(["...before", "...after"]));
+
+// effective_stride is config.stride, or config.kernel when stride is 0.
+// Native dtype-specific paths may accept unbatched CHW input and return unbatched CHW output; the displayed contract is the common NCHW form.
+extern function max_pool2d(x: Tensor(["N", "C", "H", "W"]), *, kernel: int, stride: int = 0, padding: int = 0)
+    -> (output: Tensor(["N", "C", "floor((H + 2*padding - kernel)/effective_stride) + 1", "floor((W + 2*padding - kernel)/effective_stride) + 1"]));
+
+// broadcast_dims = broadcast(A, B).
+extern function maximum(a: Tensor(["...A"]), b: Tensor(["...B"]))
+    -> (output: Tensor(["...broadcast_dims"]));
+
+// before/after surround the normalized config.dim axis.
+// The primary output shape applies when config.keepdim is false; the alternative retains a size-one axis when true.
+// A scalar input [] remains [] for config.dim = 0 or -1, including when retaining axes.
+extern function mean(x: Tensor(["...before", "D", "...after"]), *, dim: int = -1, keepdim: bool = false)
+    -> (output: Tensor(["...before", "...after"]));
+
+extern function mean_all(x: Tensor(["...dims"]))
+    -> (output: Tensor([]));
+
+extern function merge_heads(input: Tensor(["B", "H", "T", "D"]))
+    -> (output: Tensor(["B", "T", "H * D"]));
+
+// before/after surround the normalized config.dim axis.
+// The primary output shape applies when config.keepdim is false; the alternative retains a size-one axis when true.
+// A scalar input [] remains [] for config.dim = 0 or -1, including when retaining axes.
+extern function min(x: Tensor(["...before", "D", "...after"]), *, dim: int = -1, keepdim: bool = false)
+    -> (output: Tensor(["...before", "...after"]));
+
+// broadcast_dims = broadcast(A, B).
+extern function minimum(a: Tensor(["...A"]), b: Tensor(["...B"]))
+    -> (output: Tensor(["...broadcast_dims"]));
+
+// Prediction and target shapes must match.
+// Low-precision storage types also permit broadcast-compatible prediction and target shapes.
+extern function mse_loss(prediction: Tensor(["...dims"]), target: Tensor(["...dims"]))
+    -> (output: Tensor([]));
+
+// broadcast_dims = broadcast(A, B).
+extern function mul(a: Tensor(["...A"]), b: Tensor(["...B"]))
+    -> (output: Tensor(["...broadcast_dims"]));
+
+extern function mul_scalar(a: Tensor(["...dims"]), *, b: float)
+    -> (output: Tensor(["...dims"]));
+
+// broadcast_dims = broadcast(A, B).
+extern function ne(a: Tensor(["...A"]), b: Tensor(["...B"]))
+    -> (output: Tensor(["...broadcast_dims"]));
+
+extern function normal(*, shape: array, dtype: str = "float32", mean: float = 0, stddev: float = 1)
+    -> (output: Tensor(["...config.shape"]));
+
+extern function ones(*, shape: array, dtype: str = "float32")
+    -> (output: Tensor(["...config.shape"]));
+
+// The output is a flat concatenation of separately flattened projections.
+extern function packed_linear(input: Tensor(["...batch", "I"]), weight: Tensor(["sum(config.output_sizes)", "I"]), bias: Tensor(["sum(config.output_sizes)"]) = none, *, output_sizes: array)
+    -> (output: Tensor(["product(batch) * sum(config.output_sizes)"]));
+
+// axes is a permutation of all input axes.
+// permuted_dims[i] = dims[axes[i]], with axes from config.axes.
+extern function permute(x: Tensor(["...dims"]), *, axes: array)
+    -> (output: Tensor(["...permuted_dims"]));
+
+extern function position_ids(input: Tensor(["...dims"]), *, axis: int = 1)
+    -> (output: Tensor(["input.shape[config.axis]"]));
+
+// broadcast_dims = broadcast(A, B).
+extern function pow(a: Tensor(["...A"]), b: Tensor(["...B"]))
+    -> (output: Tensor(["...broadcast_dims"]));
+
+extern function pow_scalar(a: Tensor(["...dims"]), *, b: float)
+    -> (output: Tensor(["...dims"]));
+
+// before/after surround the normalized config.dim axis.
+// The primary output shape applies when config.keepdim is false; the alternative retains a size-one axis when true.
+// A scalar input [] remains [] for config.dim = 0 or -1, including when retaining axes.
+extern function prod(x: Tensor(["...before", "D", "...after"]), *, dim: int = -1, keepdim: bool = false)
+    -> (output: Tensor(["...before", "...after"]));
+
+extern function quick_gelu(value: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+extern function real(x: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+extern function relu(x: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+// Left-pad dims with 1 to match config.repeats length; repeated_dims[i] = padded_dims[i] * config.repeats[i].
+extern function repeat(x: Tensor(["...dims"]), *, repeats: array)
+    -> (output: Tensor(["...repeated_dims"]));
+
+// target_dims resolves config.shape: 0 copies the matching input axis, at most one -1 is inferred, and element count is unchanged.
+extern function reshape(x: Tensor(["...dims"]), *, shape: array)
+    -> (output: Tensor(["...target_dims"]));
+
+extern function rms_norm(x: Tensor(["...batch", "D"]), weight: Tensor(["D"]), *, eps: float = 1e-05, rounding: str(["output", "normalized"]) = "output")
+    -> (output: Tensor(["...batch", "D"]));
+
+// D is even; cosine and sine broadcast to the full input shape without expanding it.
+extern function rotary_embedding(x: Tensor(["...batch", "D"]), cosine: Tensor(["...cos_dims"]), sine: Tensor(["...sin_dims"]))
+    -> (output: Tensor(["...batch", "D"]));
+
+extern function rsqrt(x: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+// Q/K embedding dimensions match; K/V sequence lengths match. Mask broadcasts to attention weights.
+extern function scaled_dot_product_attention(query: Tensor(["..."]), key: Tensor(["..."]), value: Tensor(["..."]), mask: Tensor(["..."]) = none, *, dropout_p: float = 0, is_causal: bool = false, scale: float = auto, enable_gqa: bool = false, causal: bool = false)
+    -> (output: Tensor(["...", "L", "Ev"]));
+
+extern function scatter(x: Tensor(["...dims"]), indices: Tensor(["...index_dims"]), source: Tensor(["...index_dims"]), *, dim: int)
+    -> (output: Tensor(["...dims"]));
+
+extern function sgn(x: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+extern function sigmoid(input: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+extern function sign(x: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+extern function silu(x: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+// broadcast_dims = broadcast(A, B).
+extern function silu_mul(gate: Tensor(["...A"]), up: Tensor(["...B"]))
+    -> (output: Tensor(["...broadcast_dims"]));
+
+extern function sin(x: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+extern function sinusoidal_embedding(*, step: int, width: int, frequency_shift: float, cosine_first: bool, dtype: str)
+    -> (output: Tensor([1, "config.width"]));
+
+// before/after are the dimensions before/after the normalized config.dim axis; D is its extent.
+// L is the nonnegative number of indices selected by config.start, config.stop and config.step after native index normalization.
+extern function slice(x: Tensor(["...before", "D", "...after"]), *, dim: int, start: int, stop: int, step: int = 1)
+    -> (output: Tensor(["...before", "L", "...after"]));
+
+extern function soft_target_cross_entropy(logits: Tensor(["...examples", "C"]), probabilities: Tensor(["...examples", "C"]))
+    -> (output: Tensor([]));
+
+// config.dim addresses an existing input axis.
+extern function softmax(x: Tensor(["...dims"]), *, dim: int = -1)
+    -> (output: Tensor(["...dims"]));
+
+extern function sort(x: Tensor(["...dims"]), *, dim: int = -1, descending: bool = false)
+    -> (values: Tensor(["...dims"]), indices: Tensor(["...dims"]));
+
+// The output descriptor applies to each output; output count is ceil(x.shape[dim] / config.size).
+// before/after are the dimensions before/after the normalized config.dim axis; D is its extent.
+// i is the zero-based output index, 0 <= i < ceil(D / config.size).
+extern function split(x: Tensor(["...before", "D", "...after"]), *, size: int, dim: int = 0)
+    -> (output: Tensor(["...before", "min(config.size, D - i * config.size)", "...after"])...);
+
+// D % config.heads == 0.
+extern function split_heads(input: Tensor(["B", "T", "D"]), *, heads: int)
+    -> (output: Tensor(["B", "config.heads", "T", "D / config.heads"]));
+
+extern function sqrt(x: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+// before/after are the dimensions before/after the normalized config.dim axis; D is its extent.
+// Remove the selected axis when D = 1; otherwise preserve the input dimensions.
+// A scalar input [] remains [] for config.dim = 0 or -1.
+extern function squeeze(x: Tensor(["...before", "D", "...after"]), *, dim: int)
+    -> (output: Tensor(["...before", "...after"]));
+
+// remaining_dims preserves dims order after removing size-one axes.
+extern function squeeze_all(x: Tensor(["...dims"]))
+    -> (output: Tensor(["...remaining_dims"]));
+
+// broadcast_dims = broadcast(A, B).
+extern function sub(a: Tensor(["...A"]), b: Tensor(["...B"]))
+    -> (output: Tensor(["...broadcast_dims"]));
+
+extern function sub_scalar(a: Tensor(["...dims"]), *, b: float)
+    -> (output: Tensor(["...dims"]));
+
+// before/after surround the normalized config.dim axis.
+// The primary output shape applies when config.keepdim is false; the alternative retains a size-one axis when true.
+// A scalar input [] remains [] for config.dim = 0 or -1, including when retaining axes.
+extern function sum(x: Tensor(["...before", "D", "...after"]), *, dim: int = -1, keepdim: bool = false)
+    -> (output: Tensor(["...before", "...after"]));
+
+extern function sum_all(x: Tensor(["...dims"]))
+    -> (output: Tensor([]));
+
+extern function swish(x: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+extern function tanh(x: Tensor(["...dims"]))
+    -> (output: Tensor(["...dims"]));
+
+// Hq % Hkv == 0; additive mask, when present, broadcasts to [B,Hq,Q,K].
+extern function tiled_attention(query: Tensor(["B", "Hq", "Q", "D"]), key: Tensor(["B", "Hkv", "K", "D"]), value: Tensor(["B", "Hkv", "K", "Dv"]), mask: Tensor(["...mask_dims"]), *, divisor: float = 1, query_tile: int = 32, causal: bool = false, causal_offset: int = 0, tiling: str(["queries", "heads"]) = "queries")
+    -> (output: Tensor(["B", "Hq", "Q", "Dv"]));
+
+// L == config.height * config.width.
+extern function token_image(tokens: Tensor(["B", "L", "C"]), *, height: int, width: int)
+    -> (output: Tensor(["B", "C", "config.height", "config.width"]));
+
+// transposed_dims equals dims with dimensions at config.a and config.b exchanged.
+extern function transpose(x: Tensor(["...dims"]), *, a: int, b: int)
+    -> (output: Tensor(["...transposed_dims"]));
+
+// Input rank >= 2; triangular masking uses the last two dimensions.
+extern function tril(x: Tensor(["...dims"]), *, diagonal: int = 0)
+    -> (output: Tensor(["...dims"]));
+
+// Input rank >= 2; triangular masking uses the last two dimensions.
+extern function triu(x: Tensor(["...dims"]), *, diagonal: int = 0)
+    -> (output: Tensor(["...dims"]));
+
+extern function uniform(*, shape: array, dtype: str = "float32", low: float = 0, high: float = 1)
+    -> (output: Tensor(["...config.shape"]));
+
+// The new size-one dimension is inserted at config.dim; before/after retain the original dimensions.
+extern function unsqueeze(x: Tensor(["...before", "...after"]), *, dim: int)
+    -> (output: Tensor(["...before", 1, "...after"]));
+
+extern function upsample_nearest2d(x: Tensor(["N", "C", "H", "W"]), *, scale_height: int = 2, scale_width: int = 2)
+    -> (output: Tensor(["N", "C", "H * config.scale_height", "W * config.scale_width"]));
+
+// broadcast_dims = broadcast(C, A, B).
+extern function where(condition: Tensor(["...C"]), a: Tensor(["...A"]), b: Tensor(["...B"]))
+    -> (output: Tensor(["...broadcast_dims"]));
+
+extern function zeros(*, shape: array, dtype: str = "float32")
+    -> (output: Tensor(["...config.shape"]));

@@ -90,7 +90,7 @@ PpoIteration PpoRunner::update() {
             for (size_t i = begin; i < std::min(begin + settings_.minibatch_size, order.size()); ++i)
                 batch.push_back(rollout[order[i]]);
             const PpoResult updated = ppo_update(model_, optimizer_, batch,
-                settings_.standard_deviation, settings_.clip, settings_.value_coefficient);
+                settings_.standard_deviation, settings_.clip, settings_.value_coefficient, settings_.loss_graph);
             result.policy_loss += updated.policy_loss;
             result.value_loss += updated.value_loss;
             result.gradient_norm += updated.gradient_norm;

@@ -175,7 +175,7 @@ void run_server(const std::filesystem::path& config_path, bool open_web) {
         if (config.contains("chat")) throw std::invalid_argument("chat settings require model.type llm");
         if (config.contains("training")) {
             const Json& training = config.at("training");
-            check_fields(training, {"directory", "learning_rate", "weight_decay", "clip_grad_norm", "seed"});
+            check_fields(training, {"directory", "learning_rate", "weight_decay", "clip_grad_norm", "seed", "loss_graph"});
             if (training.at("directory").string().empty()) throw std::invalid_argument("Expected a training directory");
         }
         const Backend backend = parse_backend(model.string_or("backend", "cpu"));

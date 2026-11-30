@@ -1,63 +1,78 @@
-#include <algorithm>
-#include <stdexcept>
-
 #include "Models/Model.h"
+#include "Models/GraphLanguage.h"
+#include "Models/GraphSyntax.h"
+
+#include <algorithm>
+#include <fstream>
+#include <set>
+#include <stdexcept>
 
 namespace elman {
 namespace {
-Json include_file(const std::filesystem::path& path,
-                  std::vector<std::filesystem::path>& stack);
-
-Json expand_includes(const Json& value, const std::filesystem::path& directory,
-                     std::vector<std::filesystem::path>& stack, int depth) {
-  if (depth > 128) {
-    throw std::invalid_argument("Model JSON nesting limit exceeded");
-  }
-  if (value.is_array()) {
-    Json::Array result;
-    for (const auto& item : value.array()) {
-      result.push_back(expand_includes(item, directory, stack, depth + 1));
+std::string normalize(std::string source) {
+    if (source.compare(0, 3, "\xef\xbb\xbf") == 0)
+        source.erase(0, 3);
+    std::string normalized;
+    normalized.reserve(source.size());
+    for (size_t i = 0; i < source.size(); ++i) {
+        if (source[i] == '\r') {
+            normalized += '\n';
+            if (i + 1 < source.size() && source[i + 1] == '\n')
+                ++i;
+        } else
+            normalized += source[i];
     }
-    return result;
-  }
-  if (!value.is_object()) {
-    return value;
-  }
-  if (value.contains("$include")) {
-    if (value.object().size() != 1 || value.at("$include").string().empty()) {
-      throw std::invalid_argument(
-          "$include requires a nonempty path and no sibling fields");
+    return normalized;
+}
+Json finish(Json::Object bundle) {
+    const auto program = language::compile(bundle);
+    for (const auto& item : program.metadata.object())
+        bundle[item.first] = item.second;
+    return bundle;
+}
+void collect(const std::filesystem::path& path, const std::string& key, Json::Object& sources,
+             std::vector<std::filesystem::path>& stack) {
+    const auto canonical = std::filesystem::canonical(path);
+    if (stack.size() >= 32 || std::find(stack.begin(), stack.end(), canonical) != stack.end())
+        throw std::invalid_argument(path.u8string() + ":1:1: Cyclic or excessively deep import");
+    if (sources.count(key))
+        return;
+    if (canonical.extension() != ".graph")
+        throw std::invalid_argument("ElmanGraph models require the .graph extension");
+    std::ifstream file(canonical, std::ios::binary);
+    if (!file)
+        throw std::invalid_argument("Cannot read graph source: " + canonical.u8string());
+    std::string source((std::istreambuf_iterator<char>(file)), {});
+    if (source.size() > 8 * 1024 * 1024 || sources.size() >= 128)
+        throw std::invalid_argument("Graph source bundle size limit exceeded");
+    // Accept a UTF-8 BOM from Windows editors.
+    source = normalize(std::move(source));
+    stack.push_back(canonical);
+    const auto unit = language::syntax::parse(source, key);
+    for (const auto& import : unit.imports) {
+        auto relative = std::filesystem::u8path(import.path);
+        if (relative.is_absolute() || relative.extension() != ".graph")
+            import.location.fail("Imports require relative .graph paths");
+        const auto imported_key =
+            (std::filesystem::u8path(key).parent_path() / relative).lexically_normal().generic_u8string();
+        collect(canonical.parent_path() / relative, imported_key, sources, stack);
     }
-    return include_file(
-        directory / std::filesystem::u8path(value.at("$include").string()),
-        stack);
-  }
-  Json::Object result;
-  for (const auto& item : value.object()) {
-    result[item.first] =
-        expand_includes(item.second, directory, stack, depth + 1);
-  }
-  return result;
+    stack.pop_back();
+    sources[key] = source;
 }
+} // namespace
 
-Json include_file(const std::filesystem::path& path,
-                  std::vector<std::filesystem::path>& stack) {
-  const auto canonical = std::filesystem::canonical(path);
-  if (stack.size() >= 32 ||
-      std::find(stack.begin(), stack.end(), canonical) != stack.end()) {
-    throw std::invalid_argument(
-        "Cyclic or excessively deep model JSON include: " + path.u8string());
-  }
-  stack.push_back(canonical);
-  Json result =
-      expand_includes(Json::read(canonical), canonical.parent_path(), stack, 0);
-  stack.pop_back();
-  return result;
+Json parse_model_definition(const std::string& source, const std::string& filename) {
+    return finish({{"format", "elman.source"},
+                   {"version", 1},
+                   {"entry", filename},
+                   {"sources", Json::Object{{filename, normalize(source)}}}});
 }
-}  // namespace
-
 Json read_model_definition(const std::filesystem::path& path) {
-  std::vector<std::filesystem::path> stack;
-  return include_file(path, stack);
+    Json::Object sources;
+    std::vector<std::filesystem::path> stack;
+    const auto key = path.filename().generic_u8string();
+    collect(path, key, sources, stack);
+    return finish({{"format", "elman.source"}, {"version", 1}, {"entry", key}, {"sources", sources}});
 }
-}  // namespace elman
+} // namespace elman

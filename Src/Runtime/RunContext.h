@@ -46,5 +46,9 @@ struct Dataset final : BatchDataset {
 
 Tensor classification_loss(const Tensor& logits, const Tensor& targets,
                            int classes);
+// Dataset dimensions live in the training configuration, outside graph Tensor types.
+Shape training_sample_shape(const Model& model, const Json& data);
+// Sampling uses the execution bound, independently of the training window length.
+int sampling_context_length(const Model& model, const Json& sampling);
 
 }  // namespace elman

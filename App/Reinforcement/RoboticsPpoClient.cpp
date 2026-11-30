@@ -140,6 +140,9 @@ std::vector<float> pack_weights(const Model& model) {
   std::vector<float> packed;
   packed.reserve(weight_count);
   for (int layer = 0; layer < 4; ++layer) {
+    if (parameters[2 * layer].value.shape() != Shape{widths[layer], widths[layer + 1]} ||
+        parameters[2 * layer + 1].value.shape() != Shape{widths[layer + 1]})
+      throw std::runtime_error("Robotics source must preserve the actor.bin parameter layout");
     const std::vector<float> weight = parameters[2 * layer].value.data();
     const std::vector<float> bias = parameters[2 * layer + 1].value.data();
     for (int out = 0; out < widths[layer + 1]; ++out)
@@ -174,25 +177,6 @@ void unpack_weights(Model& model, const Packet& packet) {
   }
 }
 
-std::vector<float> actor_forward(const std::vector<float>& weights, const std::vector<float>& input) {
-  if (input.size() != 86) throw std::runtime_error("Invalid PPO observation width");
-  std::vector<float> values = input;
-  size_t cursor = 0;
-  for (int layer = 0; layer < 4; ++layer) {
-    std::vector<float> next(widths[layer + 1]);
-    for (int out = 0; out < widths[layer + 1]; ++out) {
-      float sum = 0;
-      for (int in = 0; in < widths[layer]; ++in)
-        sum += values[in] * weights[cursor + size_t(out) * widths[layer] + in];
-      next[out] = sum + weights[cursor + size_t(widths[layer]) * widths[layer + 1] + out];
-      if (layer != 3 && next[out] < 0) next[out] = std::exp(next[out]) - 1;
-    }
-    cursor += size_t(widths[layer] + 1) * widths[layer + 1];
-    values = std::move(next);
-  }
-  return values;
-}
-
 class RemoteEnvironment final : public rl::PpoEnvironment {
  public:
   RemoteEnvironment(Channel& channel, uint8_t id) : channel_(channel), id_(id) {}
@@ -220,7 +204,8 @@ class RemoteEnvironment final : public rl::PpoEnvironment {
 };
 }  // namespace
 
-int robotics_ppo_client(int port) {
+int robotics_ppo_client(int port, const std::string& model_path, const std::string& loss_path,
+                       const std::string& backend_name) {
   SocketRuntime runtime;
   Channel channel(port);
   try {
@@ -233,15 +218,14 @@ int robotics_ppo_client(int port) {
     const uint32_t rollout = decode<uint32_t>(config, 8);
     if (!updates || !count || count > 8 || rollout < 32 || rollout % count)
       throw std::runtime_error("Invalid PPO training settings");
-    if (!backend_available(Backend::CUDA)) throw std::runtime_error("Robotics PPO needs CUDA");
-    const Json definition = Json::parse(R"({"format":"elman.model","version":1,
-      "architecture":"continuous_actor_critic","name":"robotics","input_features":86,
-      "actions":24,"hidden_features":128,"hidden_layers":3})");
-    std::unique_ptr<Model> model = create_model(definition, Backend::CUDA, 42);
-    if (model->parameters().size() != 8 || model->parameters()[6].name != "layers.3.weight" ||
-        model->parameters()[6].value.shape() != Shape{128, 25})
+    const Backend backend = parse_backend(backend_name);
+    if (!backend_available(backend)) throw std::runtime_error("Requested robotics PPO backend is unavailable");
+    const Json definition = read_model_definition(std::filesystem::u8path(model_path));
+    std::unique_ptr<Model> model = create_model(definition, backend, 42);
+    if (model->sample_shape() != Shape{86} || model->output_classes() != 25 || model->parameters().size() != 8)
       throw std::runtime_error("Unexpected robotics PPO model layout");
-    model->parameters()[6].value.assign(std::vector<float>(model->parameters()[6].value.numel(), 0));
+    GraphModel loss_graph(read_model_definition(std::filesystem::u8path(loss_path)), backend, 1);
+    if (!loss_graph.parameters().empty()) throw std::invalid_argument("PPO loss graphs cannot own trainable parameters");
     const std::vector<float> baseline = pack_weights(*model);
     channel.send_packet('B', baseline.data(), static_cast<uint32_t>(baseline.size() * sizeof(float)));
     unpack_weights(*model, initial);
@@ -261,11 +245,14 @@ int robotics_ppo_client(int port) {
     settings.rollout_actions = static_cast<int>(rollout);
     settings.standard_deviation = 0.15f;
     settings.reward_scale = 0.02f;
+    settings.loss_graph = &loss_graph;
     rl::PpoRunner runner(*model, optimizer, std::move(environments),
-      [](const Model& source) {
-        auto weights = std::make_shared<std::vector<float>>(pack_weights(source));
-        return rl::PpoInference([weights](const std::vector<float>& observation) {
-          return actor_forward(*weights, observation);
+      [&definition](const Model& source) {
+        std::shared_ptr<Model> snapshot = create_model(definition, Backend::CPU, 42);
+        for (size_t i = 0; i < source.parameters().size(); ++i)
+          snapshot->parameters()[i].value.assign(source.parameters()[i].value.data());
+        return rl::PpoInference([snapshot](const std::vector<float>& observation) {
+          return snapshot->forward(Tensor::from_data({1, 86}, observation), false).data();
         });
       }, settings);
     runner.run(static_cast<int>(updates), [&](const rl::PpoIteration& iteration) {

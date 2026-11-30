@@ -1,16 +1,16 @@
 #pragma once
 
-#include "IO/Json.h"
+#include "Models/GraphLanguage.h"
 #include "Layers/Module.h"
 
 namespace elman::nn {
 
 using TensorMap = std::map<std::string, Tensor>;
 
-// A reusable layer DAG. Sequence is the single-input/single-output shorthand.
+// Executes the compiler DAG through native layers, autograd and fusion.
 class GraphModule final : public Module {
  public:
-  GraphModule(const Json& definition, Backend backend, uint32_t& seed);
+  GraphModule(const language::Program& program, Backend backend, uint32_t& seed);
   TensorMap run(const TensorMap& inputs, uint32_t seed = 1);
 
  private:
@@ -37,6 +37,5 @@ std::vector<Tensor> execute_operation(const std::string& type,
                                       const std::vector<Tensor>& inputs,
                                       const Json& config, Backend backend,
                                       uint32_t seed, bool training);
-Json resolve_model_config(const Json& definition);
 
 }  // namespace elman::nn

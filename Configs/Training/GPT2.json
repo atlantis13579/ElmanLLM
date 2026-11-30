@@ -2,13 +2,15 @@
   "format": "elman.training",
   "version": 1,
   "model_name": "GPT2",
-  "model": "../../Models/GPT2.json",
+  "model": "../../Models/GPT2.graph",
   "backend": "cuda",
   "data": {
     "format": "token_csv",
     "path": "../../Intermediate/TrainingData/gpt2_sample.csv",
     "limit_samples": 1,
-    "sequence_length": 8
+    "sample_shape": [
+      8
+    ]
   },
   "training": {
     "steps": 1,
@@ -27,8 +29,7 @@
     "checkpoint_every": 0,
     "lr_schedule": "constant",
     "warmup_steps": 0,
-    "min_lr_ratio": 0.1,
-    "require_loss_decrease": false
+    "min_lr_ratio": 0.1
   },
   "output": {
     "checkpoint": "../../Intermediate/Runs/gpt2_full/model.elman",

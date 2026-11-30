@@ -36,7 +36,9 @@ protected:
 };
 
 std::unique_ptr<Model> create_model(const Json& definition, Backend backend, uint32_t seed = 42);
-// Resolve relative JSON includes into a self-contained checkpoint definition.
+// Compile Graph source and embed imports in a self-contained checkpoint bundle.
+Json parse_model_definition(const std::string& source,
+                            const std::string& filename = "<memory>");
 Json read_model_definition(const std::filesystem::path& path);
 
 }

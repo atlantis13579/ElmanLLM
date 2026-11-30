@@ -110,7 +110,7 @@ struct WhisperSession::Impl {
     }
 
     DecodedWindow decode(const WhisperMemory& memory, const WhisperOptions& options,
-                          const SpeechProgress& progress, double fraction) const {
+                          const SpeechProgress& progress, double fraction, double window_share) const {
         DecodedWindow result;
         auto initial = model.decode({start}, memory);
         const auto initial_logits = initial.logits.data();
@@ -135,7 +135,8 @@ struct WhisperSession::Impl {
         const int limit = std::min(options.max_tokens, model.config().text_context - int(prompt.size()) - 2);
         if (limit <= 0) throw std::invalid_argument("Whisper text context is too short");
         for (int step = 0; step < limit && !active.empty(); ++step) {
-            report(progress, fraction, "Recognizing speech");
+            const double decoded_share = double(step) / (step + 32);
+            report(progress, fraction + window_share * (.60 + .33 * decoded_share), "Recognizing speech");
             std::vector<Hypothesis> candidates;
             for (const auto& beam : active) {
                 auto output = step ? model.decode({beam.tokens.back()}, memory, &beam.cache) : first;
@@ -187,25 +188,48 @@ Transcription WhisperSession::transcribe(const std::vector<float>& samples, cons
     AllocationPool pool(impl_->model.backend(), 512 * 1024 * 1024);
     Transcription result;
     result.language = options.language == "auto" ? "en" : options.language;
+    double last_fraction = 0;
+    SpeechProgress monotonic = [&](double fraction, const std::string& message) {
+        last_fraction = std::max(last_fraction, std::clamp(fraction, 0., 1.));
+        return !progress || progress(last_fraction, message);
+    };
     const size_t window_size = size_t(impl_->model.config().audio_context) * 320;
     const int timestamp = impl_->tokenizer.timestamp_begin();
+    size_t completed_windows = 0;
     for (size_t seek = 0; seek < samples.size();) {
         const size_t available = std::min(window_size, samples.size() - seek);
-        const double fraction = double(seek) / samples.size(), offset = seek / 16000., duration = available / 16000.;
-        report(progress, fraction, "Encoding audio");
+        const size_t remaining_windows = (samples.size() - seek - 1) / window_size + 1;
+        const double work_total = double(completed_windows + remaining_windows);
+        const double fraction = completed_windows / work_total, window_share = 1 / work_total;
+        const double offset = seek / 16000., duration = available / 16000.;
+        report(monotonic, fraction, "Encoding audio");
         std::vector<float> window(window_size, 0);
         std::copy_n(samples.begin() + seek, available, window.begin());
         double energy = 0;
         for (float value : window) energy += double(value) * value;
-        if (energy / available < 1e-12) { seek += available; continue; }
+        if (energy / available < 1e-12) {
+            seek += available;
+            ++completed_windows;
+            const size_t remaining = seek == samples.size() ? 0 : (samples.size() - seek - 1) / window_size + 1;
+            report(monotonic, double(completed_windows) / (completed_windows + remaining), "Skipping silent audio");
+            continue;
+        }
         const auto mel = impl_->spectrogram(Tensor::from_data({int(window_size)}, window, impl_->model.backend()));
         const auto encoded = impl_->model.encode(mel, [&](int layer, int count) {
-            report(progress, fraction, "Encoding audio " + std::to_string(layer + 1) + "/" + std::to_string(count)); return true;
+            report(monotonic, fraction + window_share * (.05 + .55 * double(layer) / count),
+                   "Encoding audio " + std::to_string(layer + 1) + "/" + std::to_string(count));
+            return true;
         });
         const auto memory = impl_->model.prepare_memory(encoded);
-        const auto decoded = impl_->decode(memory, options, progress, fraction);
+        const auto decoded = impl_->decode(memory, options, monotonic, fraction, window_share);
         result.language = decoded.language;
-        if (decoded.no_speech > .6 && decoded.average_logprob < -1) { seek += available; continue; }
+        if (decoded.no_speech > .6 && decoded.average_logprob < -1) {
+            seek += available;
+            ++completed_windows;
+            const size_t remaining = seek == samples.size() ? 0 : (samples.size() - seek - 1) / window_size + 1;
+            report(monotonic, double(completed_windows) / (completed_windows + remaining), "Skipping silent audio");
+            continue;
+        }
         std::vector<int32_t> text, all_text;
         std::vector<size_t> segment_ends;
         const size_t first_segment = result.segments.size();
@@ -233,9 +257,14 @@ Transcription WhisperSession::transcribe(const std::vector<float>& samples, cons
             advance = std::min(available, std::max<size_t>(160, size_t(last_end * 16000)));
         else if (!text.empty()) append(duration);
         if (options.word_timestamps && !all_text.empty()) {
-            report(progress, fraction, "Aligning words");
+            report(monotonic, fraction + window_share * .93, "Aligning words");
             const auto words = align_whisper_words(impl_->model, memory, impl_->tokenizer, decoded.prompt,
-                all_text, impl_->alignment_heads, std::max(1, int((available + 319) / 320)), decoded.language, segment_ends);
+                all_text, impl_->alignment_heads, std::max(1, int((available + 319) / 320)), decoded.language,
+                segment_ends, [&](int layer, int count) {
+                    report(monotonic, fraction + window_share * (.93 + .06 * double(layer) / count),
+                           "Aligning words " + std::to_string(layer + 1) + "/" + std::to_string(count));
+                    return true;
+                });
             size_t segment = 0;
             for (const auto& item : words) {
                 while (segment + 1 < segment_ends.size() && item.token_end > segment_ends[segment]) ++segment;
@@ -253,8 +282,11 @@ Transcription WhisperSession::transcribe(const std::vector<float>& samples, cons
             }
         }
         seek += advance;
+        ++completed_windows;
+        const size_t remaining = seek == samples.size() ? 0 : (samples.size() - seek - 1) / window_size + 1;
+        report(monotonic, double(completed_windows) / (completed_windows + remaining), "Recognizing speech");
     }
-    report(progress, 1, "Speech recognition complete");
+    report(monotonic, 1, "Speech recognition complete");
     return result;
 }
 

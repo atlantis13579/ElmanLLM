@@ -26,8 +26,8 @@ size_t Model::parameter_count() const {
     return count;
 }
 std::unique_ptr<Model> create_model(const Json& definition, Backend backend, uint32_t seed) {
+    if (definition.at("format").string() == "elman.source") return std::make_unique<GraphModel>(definition, backend, seed);
     if (definition.at("format").string() != "elman.model") throw std::invalid_argument("Unsupported model format");
-    if (definition.at("version").integer() == 2) return std::make_unique<GraphModel>(definition, backend, seed);
     if (definition.at("version").integer() != 1) throw std::invalid_argument("Unsupported model version");
     const std::string architecture = definition.at("architecture").string();
     if (architecture == "spatial_policy_value") return create_spatial_policy_value(definition, backend, seed);

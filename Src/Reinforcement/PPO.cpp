@@ -33,8 +33,9 @@ Tensor gaussian_log_probability(const Tensor& mean, const Tensor& action, double
 }
 
 PpoResult ppo_update(Model& model, Optimizer& optimizer, const std::vector<PpoStep>& batch,
-                     double standard_deviation, double clip, double value_coefficient) {
-    if (batch.empty() || !(clip > 0 && clip < 1) || !(value_coefficient >= 0))
+                     double standard_deviation, double clip, double value_coefficient, GraphModel* loss_graph) {
+    if (batch.empty() || !(clip > 0 && clip < 1) || !(value_coefficient >= 0) ||
+        !std::isfinite(value_coefficient) || !std::isfinite(standard_deviation) || standard_deviation <= 0)
         throw std::invalid_argument("Invalid PPO minibatch or coefficients");
     const int features = model.sample_shape().at(0);
     const int actions = model.output_classes() - 1;
@@ -58,6 +59,24 @@ PpoResult ppo_update(Model& model, Optimizer& optimizer, const std::vector<PpoSt
     Tensor output = model.forward(Tensor::from_data({n, features}, observations, backend), true);
     Tensor mean = slice(output, 1, 0, actions);
     Tensor value = squeeze(slice(output, 1, actions, actions + 1), 1);
+    if (loss_graph) {
+        const auto scalar = [&](double value) { return Tensor::from_data({}, {float(value)}, backend); };
+        const auto losses = loss_graph->forward(nn::TensorMap{
+            {"mean", mean}, {"value", value},
+            {"action", Tensor::from_data({n, actions}, actions_data, backend)},
+            {"old_log_probability", Tensor::from_data({n}, old_log, backend)},
+            {"advantage", Tensor::from_data({n}, advantages, backend)},
+            {"target_value", Tensor::from_data({n}, targets, backend)},
+            {"standard_deviation", scalar(standard_deviation)}, {"clip", scalar(clip)},
+            {"value_coefficient", scalar(value_coefficient)}}, true);
+        Tensor loss = losses.at("loss");
+        const float policy = losses.at("policy_loss").data().at(0), critic = losses.at("value_loss").data().at(0);
+        if (loss.numel() != 1 || !std::isfinite(loss.data().at(0)) || !std::isfinite(policy) || !std::isfinite(critic))
+            throw std::runtime_error("Non-finite source PPO loss");
+        loss.backward();
+        const double norm = optimizer.update(model, optimizer.learning_rate());
+        return {optimizer.state().step, policy, critic, norm};
+    }
     Tensor log_probability = gaussian_log_probability(mean, Tensor::from_data({n, actions}, actions_data, backend), standard_deviation);
     Tensor ratio = exp(sub(log_probability, Tensor::from_data({n}, old_log, backend)));
     Tensor advantage = Tensor::from_data({n}, advantages, backend);

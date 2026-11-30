@@ -2,13 +2,15 @@
   "format": "elman.training",
   "version": 1,
   "model_name": "nanoGPT",
-  "model": "../../Models/NanoGPT.json",
+  "model": "../../Models/NanoGPT.graph",
   "backend": "cuda",
   "data": {
     "format": "character_text",
-    "path": "H:/data/tiny_shakespeare/input.txt",
-    "sequence_length": 256,
-    "train_fraction": 0.9
+    "path": "../../Intermediate/Datasets/tiny_shakespeare/input.txt",
+    "train_fraction": 0.9,
+    "sample_shape": [
+      256
+    ]
   },
   "training": {
     "steps": 5000,
@@ -30,7 +32,6 @@
     "lr_schedule": "cosine",
     "warmup_steps": 100,
     "min_lr_ratio": 0.1,
-    "require_loss_decrease": true,
     "precision": "float32",
     "matmul_precision": "fp32",
     "convolution_precision": "fp32",

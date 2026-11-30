@@ -2,6 +2,7 @@
 
 #include "Core/Tensor.h"
 #include <filesystem>
+#include <functional>
 #include <memory>
 
 namespace elman {
@@ -32,7 +33,8 @@ public:
     WhisperMemory prepare_memory(const Tensor& encoded) const;
     WhisperOutput decode(const std::vector<int32_t>& tokens, const WhisperMemory& memory,
                           const WhisperCache* past = nullptr,
-                          const std::vector<std::pair<int, int>>& alignment_heads = {}) const;
+                          const std::vector<std::pair<int, int>>& alignment_heads = {},
+                          const std::function<bool(int, int)>& progress = {}) const;
 
 private:
     struct Impl;

@@ -1,8 +1,13 @@
 #include "IO/CTranslate2.h"
+#include "Core/TensorDispatch.h"
+#include "Kernals/inference_ops.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <iostream>
+#include <numeric>
 #include <stdexcept>
 
 using namespace elman;
@@ -52,6 +57,91 @@ void near(const Tensor& value, const std::vector<float>& expected) {
     for (size_t i = 0; i < actual.size(); ++i)
         check(std::abs(actual[i] - expected[i]) < 1e-5, "Unexpected tensor value");
 }
+void translation_norm_parity(Backend backend) {
+    const float epsilon = 1e-5f;
+    int epsilon_bits;
+    std::memcpy(&epsilon_bits, &epsilon, sizeof(epsilon_bits));
+    for (const auto& shape : {Shape{1, 128}, Shape{1, 512}, Shape{11, 512},
+                              Shape{11, 768}, Shape{11, 1024}, Shape{23, 1024}, Shape{23, 2048}}) {
+        const int width = shape.back();
+        std::vector<float> source(size_t(shape[0]) * width), scale(width), offset(width);
+        for (size_t i = 0; i < source.size(); ++i)
+            source[i] = float(int(i * 37 % 257) - 128) / 17.f;
+        for (int i = 0; i < width; ++i) {
+            scale[i] = 1.f + float(int(i * 13 % 31) - 15) / 100.f;
+            offset[i] = float(int(i * 19 % 43) - 21) / 100.f;
+        }
+        const Tensor input = Tensor::from_data(shape, source, backend, false, DType::Float16);
+        const Tensor weight = Tensor::from_data({width}, scale, backend, false, DType::Float16);
+        const Tensor bias = Tensor::from_data({width}, offset, backend, false, DType::Float16);
+        const Tensor expected = layer_norm(input, weight, bias, epsilon);
+        const Tensor actual = dispatch_tensor("translation_layer_norm", shape, {input, weight, bias},
+                                              {epsilon_bits}, DType::Float16);
+        if (backend == Backend::CUDA)
+            check(expected.raw_data() == actual.raw_data(), "Translation norm differs at FP16 bit level");
+        else {
+            const auto reference = expected.data(), result = actual.data();
+            check(reference.size() == result.size(), "Translation norm output size changed");
+            for (size_t i = 0; i < reference.size(); ++i)
+                check(std::abs(reference[i] - result[i]) <= 0.015f,
+                      "Translation norm differs from the generic Metal operator");
+        }
+    }
+}
+void translation_candidates_parity(Backend backend) {
+    constexpr int batch = 2, vocabulary = 32, count = 4;
+    std::vector<float> scores(batch * vocabulary);
+    for (size_t i = 0; i < scores.size(); ++i)
+        scores[i] = float(int(i * 17 % 31) - 15) * .11f;
+    const Tensor logits = Tensor::from_data({batch, vocabulary}, scores, backend);
+    const auto packed = dispatch_tensor("translation_beam_topk", {batch, count, 2}, {logits},
+                                        {count}, DType::Float32).data();
+    check(packed.size() == size_t(batch * count * 2), "Translation candidates have invalid shape");
+    for (int row = 0; row < batch; ++row) {
+        const auto first = scores.begin() + row * vocabulary;
+        const double maximum = *std::max_element(first, first + vocabulary);
+        double sum = 0;
+        for (int i = 0; i < vocabulary; ++i) sum += std::exp(double(first[i]) - maximum);
+        const double normalizer = maximum + std::log(sum);
+        std::vector<int> order(vocabulary);
+        std::iota(order.begin(), order.end(), 0);
+        std::partial_sort(order.begin(), order.begin() + count, order.end(),
+                          [&](int left, int right) {
+                              return first[left] > first[right] ||
+                                     (first[left] == first[right] && left < right);
+                          });
+        for (int i = 0; i < count; ++i) {
+            const size_t offset = size_t(row * count + i) * 2;
+            check(packed[offset + 1] == float(order[i]), "Translation candidate ID changed");
+            check(std::abs(double(packed[offset]) - (first[order[i]] - normalizer)) < 1e-3,
+                  "Translation candidate log probability changed");
+        }
+    }
+}
+void translation_attention_parity(Backend backend) {
+    constexpr int batch = 2, heads = 4, queries = 3, keys = 7, width = 64;
+    std::vector<float> q(batch * heads * queries * width);
+    std::vector<float> k(batch * heads * keys * width);
+    std::vector<float> v(batch * heads * keys * width);
+    std::vector<float> mask(batch * keys, 0.f);
+    for (size_t i = 0; i < q.size(); ++i) q[i] = float(int(i * 19 % 101) - 50) / 61.f;
+    for (size_t i = 0; i < k.size(); ++i) k[i] = float(int(i * 13 % 97) - 48) / 59.f;
+    for (size_t i = 0; i < v.size(); ++i) v[i] = float(int(i * 23 % 103) - 51) / 67.f;
+    mask[keys - 1] = mask[batch * keys - 1] = -1e9f;
+    auto run = [&](DType dtype) {
+        const Tensor query = Tensor::from_data({batch, heads, queries, width}, q, backend, false, dtype);
+        const Tensor key = Tensor::from_data({batch, heads, keys, width}, k, backend, false, dtype);
+        const Tensor value = Tensor::from_data({batch, heads, keys, width}, v, backend, false, dtype);
+        const Tensor additive = Tensor::from_data({batch, 1, 1, keys}, mask, backend, false, dtype);
+        return tiled_attention(query, key, value, additive, std::sqrt(width),
+                               kAttentionQueryTile, true, keys - queries).data();
+    };
+    const auto expected = run(DType::Float32), actual = run(DType::Float16);
+    check(expected.size() == actual.size(), "Translation attention output size changed");
+    for (size_t i = 0; i < expected.size(); ++i)
+        check(std::isfinite(actual[i]) && std::abs(expected[i] - actual[i]) < 0.03f,
+              "Translation FP16 attention differs from FP32");
+}
 }
 
 int main(int argc, char** argv) {
@@ -59,6 +149,11 @@ int main(int argc, char** argv) {
         check(argc == 3, "Usage: elman_ctranslate2_tests BACKEND DIRECTORY");
         const Backend backend = parse_backend(argv[1]);
         if (!backend_available(backend)) return 77;
+        if (backend != Backend::CPU) {
+            translation_norm_parity(backend);
+            translation_candidates_parity(backend);
+            translation_attention_parity(backend);
+        }
         const auto directory = std::filesystem::u8path(argv[2]);
         std::filesystem::create_directories(directory);
         const auto path = directory / "model.bin";

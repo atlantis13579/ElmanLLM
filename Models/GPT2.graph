@@ -1,0 +1,39 @@
+// ElmanGraph model source.
+import "Modules/TransformerBlock.graph" as transformer;
+
+const vocab_size = 50257;
+const context_length = 1024;
+const embedding_dim = 768;
+const num_heads = 12;
+const num_layers = 12;
+const mlp_ratio = 4;
+const dropout = 0.1;
+const epsilon = 1e-05;
+
+assert(num_heads > 0);
+assert(embedding_dim % num_heads == 0, "embedding_dim must be divisible by num_heads");
+
+model(name = "GPT2",
+      architecture = "gpt2",
+      task = "language_modeling",
+      output_features = vocab_size);
+
+function main(input : Tensor([-1, -1], dtype = Int32, max_shape = [-1, context_length]))
+    -> (output : Tensor([-1, -1, vocab_size], dtype = Float32))
+{
+    token_weight = Parameter(shape = [vocab_size, embedding_dim]);
+    position_weight = Parameter(shape = [context_length, embedding_dim]);
+    tokens = embedding(input, token_weight);
+    positions = position_ids(input);
+    position_embedding = embedding(positions, position_weight);
+    sum = tokens + position_embedding;
+    drop = Dropout(sum, probability = dropout);
+    blocks = drop;
+    for i in range(num_layers) {
+        block = transformer.TransformerBlock(blocks, embedding_dim = embedding_dim, num_heads = num_heads, mlp_ratio = mlp_ratio, dropout = dropout, epsilon = epsilon);
+        blocks = block;
+    }
+    final_norm = LayerNorm(blocks, features = embedding_dim, epsilon = epsilon);
+    network = linear(final_norm, token_weight);
+    return network;
+}

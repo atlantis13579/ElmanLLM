@@ -11,13 +11,6 @@
 
 namespace elman::nn {
 namespace {
-std::vector<std::string> strings(const Json& values) {
-  std::vector<std::string> result;
-  for (const auto& value : values.array()) {
-    result.push_back(value.string());
-  }
-  return result;
-}
 Shape shape(const Json& values) {
   Shape result;
   for (const auto& value : values.array()) {
@@ -74,166 +67,10 @@ class LayerNormalization final : public Module {
   double epsilon_;
 };
 
-Json resolve(const Json& value, const Json& parameters, int depth = 0) {
-  if (depth > 64) {
-    throw std::invalid_argument("Cyclic model parameter reference");
-  }
-  if (value.is_string() && !value.string().empty() &&
-      value.string()[0] == '$') {
-    return resolve(parameters.at(value.string().substr(1)), parameters,
-                   depth + 1);
-  }
-  if (value.is_array()) {
-    Json::Array result;
-    for (const auto& item : value.array()) {
-      result.push_back(resolve(item, parameters, depth + 1));
-    }
-    return result;
-  }
-  if (value.is_object()) {
-    if (value.contains("sqrt")) {
-      const auto result =
-          std::sqrt(resolve(value.at("sqrt"), parameters, depth + 1).number());
-      if (!std::isfinite(result)) {
-        throw std::invalid_argument("Invalid square root expression");
-      }
-      return result;
-    }
-    if (value.contains("product") || value.contains("quotient")) {
-      const bool product = value.contains("product");
-      const auto args = resolve(value.at(product ? "product" : "quotient"),
-                                parameters, depth + 1)
-                            .array();
-      if (args.empty() || (!product && args.size() != 2)) {
-        throw std::invalid_argument("Invalid dimension expression");
-      }
-      double result = product ? 1 : args[0].number();
-      if (product) {
-        for (const auto& arg : args) {
-          result *= arg.number();
-        }
-      } else {
-        result /= args[1].number();
-      }
-      if (!std::isfinite(result)) {
-        throw std::invalid_argument("Invalid dimension expression result");
-      }
-      return result;
-    }
-    Json::Object result;
-    for (const auto& item : value.object()) {
-      result[item.first] = resolve(item.second, parameters, depth + 1);
-    }
-    return result;
-  }
-  return value;
-}
-Json expand_subgraphs(const Json& value, const Json& parameters,
-                      const Json& definitions, std::vector<std::string>& stack,
-                      int depth = 0) {
-  if (depth > 128) {
-    throw std::invalid_argument("Subgraph nesting limit exceeded");
-  }
-  if (value.is_array()) {
-    Json::Array result;
-    for (const auto& item : value.array()) {
-      result.push_back(
-          expand_subgraphs(item, parameters, definitions, stack, depth + 1));
-    }
-    return result;
-  }
-  if (!value.is_object()) {
-    return resolve(value, parameters);
-  }
-  if (value.contains("$include")) {
-    throw std::invalid_argument(
-        "Load JSON includes with read_model_definition(path)");
-  }
-  if (value.contains("class_name") &&
-      value.at("class_name").string() == "Subgraph") {
-    const auto& config = value.at("config");
-    for (const auto& field : config.object()) {
-      if (field.first != "ref" && field.first != "parameters") {
-        throw std::invalid_argument("Unknown Subgraph config: " + field.first);
-      }
-    }
-    const auto ref = config.at("ref").string();
-    if (!definitions.contains(ref)) {
-      throw std::invalid_argument("Unknown subgraph definition: " + ref);
-    }
-    if (std::find(stack.begin(), stack.end(), ref) != stack.end()) {
-      throw std::invalid_argument("Recursive subgraph definition: " + ref);
-    }
-    const auto& body = definitions.at(ref);
-    if (body.contains("$include")) {
-      throw std::invalid_argument(
-          "Load JSON includes with read_model_definition(path)");
-    }
-    const auto type = body.at("class_name").string();
-    if (type != "Graph" && type != "Sequence" && type != "Sequential") {
-      throw std::invalid_argument(
-          "Subgraph definition must be Graph or Sequence: " + ref);
-    }
-    auto local = body.contains("parameters") ? body.at("parameters").object()
-                                             : Json::Object{};
-    if (config.contains("parameters")) {
-      for (const auto& argument : config.at("parameters").object()) {
-        if (!local.count(argument.first)) {
-          throw std::invalid_argument("Unknown subgraph parameter: " + ref +
-                                      "." + argument.first);
-        }
-        local[argument.first] = resolve(argument.second, parameters);
-      }
-    }
-    for (const auto& argument : local) {
-      if (argument.second.is_null()) {
-        throw std::invalid_argument("Missing subgraph parameter: " + ref + "." +
-                                    argument.first);
-      }
-    }
-    stack.push_back(ref);
-    auto result = value.object();
-    result["class_name"] = type;
-    result["config"] = expand_subgraphs(body.at("config"), local, definitions,
-                                        stack, depth + 1);
-    stack.pop_back();
-    return result;
-  }
-  if (value.contains("sqrt") || value.contains("product") ||
-      value.contains("quotient")) {
-    return resolve(value, parameters);
-  }
-  Json::Object result;
-  for (const auto& item : value.object()) {
-    // Definitions remain templates until instantiated in their own parameter
-    // scope.
-    if (item.first != "definitions") {
-      result[item.first] = expand_subgraphs(item.second, parameters,
-                                            definitions, stack, depth + 1);
-    }
-  }
-  return result;
-}
 }  // namespace
-
-Json resolve_model_config(const Json& definition) {
-  std::vector<std::string> stack;
-  return expand_subgraphs(
-      definition,
-      definition.contains("parameters") ? definition.at("parameters")
-                                        : Json(Json::Object{}),
-      definition.contains("definitions") ? definition.at("definitions")
-                                         : Json(Json::Object{}),
-      stack);
-}
 
 std::unique_ptr<Module> create_layer(const std::string& type, const Json& c,
                                      Backend backend, uint32_t& seed) {
-  if (type == "Graph" || type == "Sequence" || type == "Sequential") {
-    auto config = c.object();
-    config["class_name"] = type;
-    return std::make_unique<GraphModule>(config, backend, seed);
-  }
   if (type == "Linear" || type == "Conv2d") {
     const uint32_t layer_seed = seed;
     seed += 2;
@@ -272,98 +109,24 @@ std::unique_ptr<Module> create_layer(const std::string& type, const Json& c,
   return nullptr;
 }
 
-GraphModule::GraphModule(const Json& definition, Backend backend,
+GraphModule::GraphModule(const language::Program& program, Backend backend,
                          uint32_t& seed)
     : backend_(backend) {
-  const bool sequence = definition.string_or("class_name", "Graph") != "Graph";
-  inputs_ = sequence ? std::vector<std::string>{"input"}
-                     : strings(definition.at("inputs"));
-  if (inputs_.empty()) {
-    throw std::invalid_argument("Graph requires inputs");
-  }
-  std::set<std::string> values, names;
-  for (const auto& input : inputs_) {
-    if (input.empty() || !values.insert(input).second) {
-      throw std::invalid_argument("Duplicate/empty graph input");
+  for (const auto& port : program.inputs) inputs_.push_back(port.value);
+  for (const auto& port : program.outputs) outputs_.push_back(port.value);
+  for (const auto& operation : program.nodes) {
+    Node node;
+    node.name = operation.name;
+    node.type = operation.operation;
+    node.config = operation.attributes;
+    node.inputs = operation.inputs;
+    node.outputs = operation.outputs;
+    if (node.type != "__contract")
+      validate_operation(node.type, node.config, node.inputs.size(), node.outputs.size());
+    if (auto module = create_layer(node.type, node.config, backend, seed)) {
+      node.module = &register_module(node.name, std::move(module));
     }
-  }
-  std::vector<Node> pending;
-  std::string previous = inputs_[0];
-  const int repeats = sequence ? definition.int_or("repeat", 1) : 1;
-  if (repeats <= 0 || repeats > 10000) {
-    throw std::invalid_argument("Invalid Sequence repeat count");
-  }
-  for (int repeat = 0; repeat < repeats; ++repeat) {
-    for (const auto& layer : definition.at("layers").array()) {
-      Node node;
-      node.name = layer.at("name").string();
-      if (repeats > 1) {
-        node.name += "_" + std::to_string(repeat);
-      }
-      node.type = layer.at("class_name").string();
-      if (node.name.empty() || node.name.find('.') != std::string::npos ||
-          !names.insert(node.name).second) {
-        throw std::invalid_argument("Duplicate/invalid graph layer: " +
-                                    node.name);
-      }
-      node.config =
-          layer.contains("config") ? layer.at("config") : Json(Json::Object{});
-      node.inputs = layer.contains("inputs") ? strings(layer.at("inputs"))
-                    : sequence ? std::vector<std::string>{previous}
-                               : std::vector<std::string>{};
-      node.outputs = layer.contains("outputs")
-                         ? strings(layer.at("outputs"))
-                         : std::vector<std::string>{node.name};
-      for (const auto& output : node.outputs) {
-        if (output.empty() || !values.insert(output).second) {
-          throw std::invalid_argument("Duplicate/empty graph value: " + output);
-        }
-      }
-      validate_operation(node.type, node.config, node.inputs.size(),
-                         node.outputs.size());
-      if (node.type == "Graph" &&
-          (node.inputs.size() != node.config.at("inputs").array().size() ||
-           node.outputs.size() != node.config.at("outputs").array().size())) {
-        throw std::invalid_argument("Nested graph port count mismatch: " +
-                                    node.name);
-      }
-      if (auto module = create_layer(node.type, node.config, backend, seed)) {
-        node.module = &register_module(node.name, std::move(module));
-      }
-      previous = node.outputs.at(0);
-      pending.push_back(std::move(node));
-    }
-  }
-  outputs_ = sequence ? std::vector<std::string>{previous}
-                      : strings(definition.at("outputs"));
-  if (outputs_.empty()) {
-    throw std::invalid_argument("Graph requires outputs");
-  }
-  // Parameters are explicit graph values, allowing shared weights without
-  // copies.
-  std::set<std::string> available(inputs_.begin(), inputs_.end());
-  for (const auto& parameter : named_parameters()) {
-    available.insert("@" + parameter.name);
-  }
-  while (!pending.empty()) {
-    const auto next =
-        std::find_if(pending.begin(), pending.end(), [&](const Node& node) {
-          return std::all_of(
-              node.inputs.begin(), node.inputs.end(),
-              [&](const auto& input) { return available.count(input) != 0; });
-        });
-    if (next == pending.end()) {
-      throw std::invalid_argument("Graph has a cycle or unresolved input at " +
-                                  pending.front().name);
-    }
-    available.insert(next->outputs.begin(), next->outputs.end());
-    nodes_.push_back(std::move(*next));
-    pending.erase(next);
-  }
-  for (const auto& output : outputs_) {
-    if (!available.count(output)) {
-      throw std::invalid_argument("Unknown graph output: " + output);
-    }
+    nodes_.push_back(std::move(node));
   }
   for (const auto& node : nodes_) {
     for (const auto& input : node.inputs) {
@@ -385,9 +148,6 @@ TensorMap GraphModule::run(const TensorMap& inputs, uint32_t seed) {
   for (const auto& name : inputs_) {
     values.emplace(name, inputs.at(name));
   }
-  for (const auto& parameter : named_parameters()) {
-    values.emplace("@" + parameter.name, parameter.value);
-  }
   for (auto& node : nodes_) {
     std::vector<Tensor> operands;
     for (const auto& name : node.inputs) {
@@ -395,18 +155,16 @@ TensorMap GraphModule::run(const TensorMap& inputs, uint32_t seed) {
     }
     std::vector<Tensor> result;
     try {
-      if (auto graph = dynamic_cast<GraphModule*>(node.module)) {
-        if (operands.size() != graph->inputs_.size()) {
-          throw std::invalid_argument("Nested graph input count mismatch");
-        }
-        TensorMap args;
-        for (size_t i = 0; i < operands.size(); ++i) {
-          args.emplace(graph->inputs_[i], operands[i]);
-        }
-        const auto outputs = graph->run(args, seed++);
-        for (const auto& name : graph->outputs_) {
-          result.push_back(outputs.at(name));
-        }
+      if (node.type == "__contract") {
+        const auto& value = operands.at(0);
+        const auto expected = shape(node.config.at("shape"));
+        const auto maximum = shape(node.config.at("max_shape"));
+        bool valid = value.dtype() == parse_dtype(node.config.at("dtype").string()) &&
+                     value.shape().size() == expected.size();
+        for (size_t i = 0; valid && i < expected.size(); ++i)
+          valid = (expected[i] == -1 || expected[i] == value.shape()[i]) &&
+                  (maximum.empty() || maximum[i] == -1 || value.shape()[i] <= maximum[i]);
+        if (!valid) throw std::invalid_argument(node.config.at("location").string() + ": function Tensor contract mismatch");
       } else if (node.module) {
         result.push_back(
             (*node.module)(operands.empty() ? Tensor{} : operands[0], seed++));

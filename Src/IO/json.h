@@ -39,6 +39,7 @@ public:
     double number() const;
     int integer() const;
     bool boolean() const;
+    bool operator==(const Json& other) const { return value_ == other.value_; }
     std::string string_or(const std::string& key, const std::string& fallback) const;
     double number_or(const std::string& key, double fallback) const;
     int int_or(const std::string& key, int fallback) const;

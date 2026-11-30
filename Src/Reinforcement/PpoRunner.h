@@ -31,6 +31,8 @@ struct PpoRunnerSettings {
     double clip = 0.2;
     double value_coefficient = 0.1;
     uint32_t seed = 42;
+    // The caller owns the source loss for the lifetime of the runner.
+    GraphModel* loss_graph = nullptr;
     std::function<void(size_t, const PpoEnvironment&)> on_environment_step;
 };
 

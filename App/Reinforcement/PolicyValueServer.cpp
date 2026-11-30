@@ -90,10 +90,10 @@ class PolicyValueService {
  public:
   PolicyValueService(const Path& config, const Path& initial, Path directory,
                      Backend backend, const Json& settings,
-                     std::string model_type)
+                     std::string model_type, const Path& loss_graph)
       : directory_(std::move(directory)),
         lock_(directory_),
-        definition_(Json::read(config)),
+        definition_(config.extension() == ".graph" ? read_model_definition(config) : Json::read(config)),
         backend_(backend),
         model_type_(std::move(model_type)),
         model_(create_model(definition_, backend, settings.int_or("seed", 42))),
@@ -103,6 +103,11 @@ class PolicyValueService {
                                 {"weight_decay", settings.number_or("weight_decay", 0)},
                                 {"clip_grad_norm", settings.number_or("clip_grad_norm", 1)}},
                    *model_) {
+    if (!loss_graph.empty()) {
+      loss_graph_ = std::make_unique<GraphModel>(read_model_definition(loss_graph), backend, 1);
+      if (!loss_graph_->parameters().empty())
+        throw std::invalid_argument("Policy loss graphs must not own trainable parameters");
+    }
     if (model_->architecture() != "spatial_policy_value" &&
         model_->architecture() != "spatial_policy_value_dense") {
       throw std::invalid_argument(
@@ -271,7 +276,7 @@ class PolicyValueService {
     }
     std::mt19937 rng(seed);
     policy::UpdateResult update = policy::train_batch(*model_, optimizer_, samples, batch,
-                                      objective, rng, body.bool_or("preselected", false));
+                                      objective, rng, body.bool_or("preselected", false), loss_graph_.get());
     ++revision_;
     Json::Object result = state();
     result["loss"] = policy::loss_message(update);
@@ -285,6 +290,7 @@ class PolicyValueService {
   std::string model_type_;
   std::unique_ptr<Model> model_;
   Optimizer optimizer_;
+  std::unique_ptr<GraphModel> loss_graph_;
   std::mutex mutex_;
   std::string saved_name_;
   std::list<std::pair<Path, std::unique_ptr<Model>>> snapshots_;
@@ -303,7 +309,8 @@ void serve_policy_value(const Json& config, const std::filesystem::path& base,
   PolicyValueService service(relative(model.at("path").string()),
                              relative(model.string_or("checkpoint", "")),
                              relative(train.string_or("directory", "")),
-                             backend, train, model.at("type").string());
+                             backend, train, model.at("type").string(),
+                             relative(train.string_or("loss_graph", "")));
   const Json tcp =
       config.contains("tcp") ? config.at("tcp") : Json(Json::Object{});
   TcpOptions options;

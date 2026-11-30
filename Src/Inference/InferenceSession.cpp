@@ -111,14 +111,10 @@ InferenceSession load_model_session(const std::string& model_path, const std::st
   load_inference_parameters(std::filesystem::u8path(checkpoint_path), *model, definition, backend);
   if (auto graph = std::dynamic_pointer_cast<GraphModel>(model)) {
     std::map<std::string, TensorSpec> input_specs, output_specs;
-    for (const auto& key : {"inputs", "outputs"}) {
-      auto& specs = key == std::string("inputs") ? input_specs : output_specs;
-      for (const auto& port : graph->definition().at(key).array()) {
-        Shape shape;
-        for (const auto& dim : port.at("shape").array()) shape.push_back(dim.integer());
-        specs.emplace(port.at("name").string(), TensorSpec{parse_dtype(port.at("dtype").string()), shape});
-      }
-    }
+    for (const auto& port : graph->program().inputs)
+      input_specs.emplace(port.name, TensorSpec{port.dtype, port.shape});
+    for (const auto& port : graph->program().outputs)
+      output_specs.emplace(port.name, TensorSpec{port.dtype, port.shape});
     return InferenceSession(backend, device, std::move(input_specs), std::move(output_specs),
         [graph = std::move(graph)](const NamedTensors& inputs) { return graph->forward(inputs, false); });
   }

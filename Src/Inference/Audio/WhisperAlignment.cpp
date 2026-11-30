@@ -44,14 +44,15 @@ std::vector<int> boundaries(const std::vector<float>& matrix, int rows, int fram
 std::vector<WhisperAlignedWord> align_whisper_words(const Whisper& model, const WhisperMemory& memory,
     const WhisperTokenizer& tokenizer, const std::vector<int32_t>& prompt,
     const std::vector<int32_t>& text, const std::vector<std::pair<int, int>>& heads,
-    int audio_frames, const std::string& language, const std::vector<size_t>& segment_ends) {
+    int audio_frames, const std::string& language, const std::vector<size_t>& segment_ends,
+    const std::function<bool(int, int)>& progress) {
     if (text.empty()) return {};
     if (heads.empty() || audio_frames <= 0 || audio_frames > model.config().audio_context)
         throw std::invalid_argument("Invalid Whisper alignment dimensions");
     std::vector<int32_t> tokens = prompt;
     tokens.push_back(tokenizer.token("<|notimestamps|>"));
     tokens.insert(tokens.end(), text.begin(), text.end()); tokens.push_back(tokenizer.end());
-    const auto output = model.decode(tokens, memory, nullptr, heads);
+    const auto output = model.decode(tokens, memory, nullptr, heads, progress);
     auto scores = slice(output.alignment, 2, 0, audio_frames).data();
     const int token_count = int(tokens.size()), rows = int(text.size()) + 1;
     const size_t head_stride = size_t(token_count) * audio_frames;

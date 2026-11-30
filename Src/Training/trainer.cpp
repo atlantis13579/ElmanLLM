@@ -438,9 +438,6 @@ int train_model(Model& model, const BatchDataset& data, const TrainingRun& run, 
   std::cout << "final_eval_loss=" << final_loss
             << " backend_dispatches=" << dispatches
             << " checkpoint=" << checkpoint_path << '\n';
-  require(!settings.bool_or("require_loss_decrease", false) ||
-              final_loss < initial_loss,
-          "Final evaluation loss must be below the initial loss");
   return 0;
 }
 

@@ -1,0 +1,32 @@
+// Module defaults remain in this namespace.
+const default_dropout = 0.1;
+const default_epsilon = 1e-5;
+function TransformerBlock(x : Tensor, embedding_dim : int, num_heads : int, mlp_ratio : int = 4, dropout : float = default_dropout, epsilon : float = default_epsilon)
+{
+    assert(num_heads > 0);
+    assert(embedding_dim > 0 and embedding_dim % num_heads == 0, "invalid attention dimensions");
+    norm1 = LayerNorm(x, features = embedding_dim, epsilon = epsilon);
+    qkv = Linear(norm1, in_features = embedding_dim, out_features = (3 * embedding_dim));
+    q, k, v = split(qkv, size = embedding_dim, dim = 2);
+    qheads = split_heads(q, heads = num_heads);
+    kheads = split_heads(k, heads = num_heads);
+    vheads = split_heads(v, heads = num_heads);
+    kt = transpose(kheads, a = 2, b = 3);
+    scores = qheads @ kt;
+    scale = mul_scalar(scores, b = (1 / sqrt((embedding_dim / num_heads))));
+    mask = causal_mask(x);
+    softmax = attention_softmax(scale, mask);
+    attn_drop = Dropout(softmax, probability = dropout);
+    attended = attn_drop @ vheads;
+    merged = merge_heads(attended);
+    proj = Linear(merged, in_features = embedding_dim, out_features = embedding_dim);
+    proj_drop = Dropout(proj, probability = dropout);
+    residual1 = x + proj_drop;
+    norm2 = LayerNorm(residual1, features = embedding_dim, epsilon = epsilon);
+    fc = Linear(norm2, in_features = embedding_dim, out_features = (embedding_dim * mlp_ratio));
+    gelu = gelu(fc);
+    mlp_proj = Linear(gelu, in_features = (embedding_dim * mlp_ratio), out_features = embedding_dim);
+    mlp_drop = Dropout(mlp_proj, probability = dropout);
+    residual2 = residual1 + mlp_drop;
+    return residual2;
+}

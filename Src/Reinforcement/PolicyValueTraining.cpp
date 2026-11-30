@@ -36,7 +36,7 @@ int validate_sample(const Model& model, const Sample& sample) {
 
 UpdateResult train_batch(Model& model, Optimizer& opt,
                          const std::vector<Sample>& samples, int batch,
-                         Objective objective, std::mt19937& random, bool preselected) {
+                         Objective objective, std::mt19937& random, bool preselected, GraphModel* loss_graph) {
   if (samples.empty() || batch < 1) {
     throw std::invalid_argument("A training batch needs samples");
   }
@@ -62,7 +62,7 @@ UpdateResult train_batch(Model& model, Optimizer& opt,
     policies.insert(policies.end(), s.policy.begin(), s.policy.end());
     values.push_back(s.value);
     chosen.push_back(s.action);
-    if (objective == Objective::Reinforce) {
+    if (objective == Objective::Reinforce || loss_graph) {
       size_t start = mask.size();
       mask.resize(start + actions, -1e30f);
       for (int a : s.obs.legal) {
@@ -76,6 +76,26 @@ UpdateResult train_batch(Model& model, Optimizer& opt,
   Tensor output = model.forward(Tensor::from_data(shape, input, backend), true);
   Tensor logits = slice(output, 1, 0, actions);
   Tensor targets = Tensor::from_data({batch}, values, backend);
+  if (loss_graph) {
+    std::vector<float> weights(3, 0);
+    weights.at(static_cast<size_t>(objective)) = 1;
+    const auto losses = loss_graph->forward(nn::TensorMap{
+        {"logits", logits},
+        {"prediction", squeeze(slice(output, 1, actions, actions + 1), 1)},
+        {"target_policy", Tensor::from_data({batch, actions}, policies, backend)},
+        {"target_value", targets},
+        {"actions", Tensor::from_int_data({batch}, chosen, backend)},
+        {"legal_mask", Tensor::from_data({batch, actions}, mask, backend)},
+        {"objective", Tensor::from_data({3}, weights, backend)}}, true);
+    Tensor loss = losses.at("loss");
+    const float total = loss.data().at(0), policy = losses.at("policy_loss").data().at(0),
+                value = losses.at("value_loss").data().at(0);
+    if (loss.numel() != 1 || !std::isfinite(total) || !std::isfinite(policy) || !std::isfinite(value))
+      throw std::runtime_error("Non-finite source policy-value loss");
+    loss.backward();
+    const double norm = opt.update(model, opt.learning_rate());
+    return {opt.state().step, policy, value, norm};
+  }
   Tensor cost =
       mse_loss(squeeze(slice(output, 1, actions, actions + 1), 1), targets);
   Tensor policy;

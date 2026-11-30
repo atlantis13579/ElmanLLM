@@ -44,6 +44,7 @@ int sample_command(int argc, char** argv) {
     throw std::invalid_argument("--random-weights cannot be combined with --checkpoint");
   if (!random_weights) load_checkpoint(checkpoint, *config.model, config.definition);
   const Json settings = config.json.contains("sampling") ? config.json.at("sampling") : Json(Json::Object{});
+  const int context_length = sampling_context_length(*config.model, settings);
   if (count == -1) count = settings.int_or("max_new_tokens", 1000);
   if (seed == -1) seed = settings.int_or("seed", 1337);
   if (count <= 0 || seed < 0) throw std::invalid_argument("Invalid sample length/seed");
@@ -66,7 +67,7 @@ int sample_command(int argc, char** argv) {
     SamplingRng rng(uint64_t(seed) + sample);
     std::string generated;
     for (int step = 0; step < count; ++step) {
-      const size_t length = std::min(tokens.size(), size_t(config.model->sample_shape().at(0)));
+      const size_t length = std::min(tokens.size(), size_t(context_length));
       const std::vector<int32_t> window(tokens.end() - length, tokens.end());
       const Tensor input = Tensor::from_int_data({1, int(length)}, window, config.backend);
       Tensor logits = config.model->forward(input, false, config.seed);

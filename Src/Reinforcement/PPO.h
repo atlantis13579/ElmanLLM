@@ -2,6 +2,7 @@
 
 #include "Models/Model.h"
 #include "Optimizer/Optimizer.h"
+#include "Models/GraphModel.h"
 
 namespace elman::rl {
 
@@ -28,6 +29,6 @@ struct PpoResult {
 
 PpoResult ppo_update(Model& model, Optimizer& optimizer, const std::vector<PpoStep>& batch,
                      double standard_deviation = 0.35, double clip = 0.2,
-                     double value_coefficient = 0.5);
+                     double value_coefficient = 0.5, GraphModel* loss_graph = nullptr);
 
 } // namespace elman::rl

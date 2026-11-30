@@ -1,6 +1,7 @@
 #include "Runtime/RunContext.h"
 
 #include "Core/Device.h"
+#include "Models/GraphModel.h"
 
 #include <algorithm>
 #include <cmath>
@@ -60,17 +61,54 @@ std::string Configuration::output(const std::string& key,
                                 : fallback);
 }
 
+Shape training_sample_shape(const Model& model, const Json& data) {
+  Shape declared = model.sample_shape(), result = declared;
+  const auto* graph = dynamic_cast<const GraphModel*>(&model);
+  if (graph) require(graph->program().inputs.size() == 1 && graph->program().outputs.size() == 1,
+                     "Dataset training requires a single-input, single-output graph");
+  if (data.contains("sample_shape")) {
+    result.clear();
+    for (const auto& value : data.at("sample_shape").array()) result.push_back(value.integer());
+  }
+  if (data.contains("sequence_length")) {
+    require(model.language() && declared.size() == 1, "sequence_length requires a rank-two language input");
+    const int length = data.at("sequence_length").integer();
+    require(!data.contains("sample_shape") || result == Shape{length}, "sample_shape and sequence_length disagree");
+    result = {length};
+  }
+  require(result.size() == declared.size(), "Dataset sample_shape rank mismatch (omit the batch dimension)");
+  for (size_t i = 0; i < result.size(); ++i) {
+    require(result[i] > 0, "Dynamic graph inputs require positive data.sample_shape or sequence_length");
+    require(declared[i] == -1 || declared[i] == result[i], "Dataset sample_shape differs from a fixed input dimension");
+    if (graph) {
+      const auto& maximum = graph->program().inputs[0].max_shape;
+      require(maximum.empty() || maximum[i + 1] == -1 || result[i] <= maximum[i + 1],
+              "Dataset sample_shape exceeds the graph max_shape");
+    }
+  }
+  return result;
+}
+
+int sampling_context_length(const Model& model, const Json& sampling) {
+  Shape shape = model.sample_shape();
+  require(model.language() && shape.size() == 1, "Sampling requires a rank-two language input");
+  int bound = shape[0];
+  if (const auto* graph = dynamic_cast<const GraphModel*>(&model)) {
+    require(graph->program().inputs.size() == 1, "Sampling requires a single input");
+    const auto& maximum = graph->program().inputs[0].max_shape;
+    if (bound == -1 && !maximum.empty()) bound = maximum[1];
+  }
+  const int length = sampling.int_or("context_length", bound);
+  require(length > 0 && (bound == -1 || length <= bound),
+          "Sampling requires a positive context_length within graph bounds");
+  return length;
+}
+
 Dataset::Dataset(const Configuration& config, bool validation) {
   const Json& settings = config.json.at("data");
-  sample_shape = config.model->sample_shape();
+  sample_shape = training_sample_shape(*config.model, settings);
   language = config.model->language();
   regression = config.model->regression();
-  if (language && settings.contains("sequence_length")) {
-    int length = settings.at("sequence_length").integer();
-    require(length > 0 && length <= sample_shape[0],
-            "Dataset sequence_length exceeds the model context");
-    sample_shape[0] = length;
-  }
   classes = config.model->output_classes();
   if (settings.at("format").string() == "character_text") {
     require(language && sample_shape.size() == 1, "Character text requires a language model");

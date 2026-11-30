@@ -23,12 +23,13 @@ class GraphModel final : public Model {
     return task_ == "language_modeling";
   }
   std::vector<Parameter> checkpoint_buffers() const override;
-  const Json& definition() const {
-    return definition_;
+  const language::Program& program() const {
+    return program_;
   }
 
  private:
-  Json definition_;
+  GraphModel(language::Program program, Backend backend, uint32_t seed);
+  language::Program program_;
   std::unique_ptr<nn::GraphModule> graph_;
   Shape sample_shape_;
   std::string task_;

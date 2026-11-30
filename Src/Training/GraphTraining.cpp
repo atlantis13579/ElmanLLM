@@ -6,10 +6,12 @@
 #include "IO/NumPy.h"
 #include "IO/Safetensors.h"
 #include "Optimizer/Optimizer.h"
+#include "Models/GraphModel.h"
 #include <chrono>
 #include <cmath>
 #include <iostream>
 #include <random>
+#include <optional>
 #include <set>
 #include <stdexcept>
 
@@ -67,8 +69,22 @@ int train_graph(const std::filesystem::path& configuration, const RunOptions& op
         }
         weights.emplace(entry.first, value);
     }
+    if (config.contains("model") == config.contains("graph"))
+        throw std::invalid_argument("Training requires exactly one source model or imported graph");
+    std::unique_ptr<GraphModel> source;
+    std::optional<InferenceSession> imported;
+    if (config.contains("model")) {
+        source = std::make_unique<GraphModel>(
+            read_model_definition(root / std::filesystem::u8path(config.at("model").string())), backend, seed);
+        for (const auto& parameter : source->parameters()) {
+            if (weights.count(parameter.name))
+                throw std::invalid_argument("Source parameter conflicts with an external tensor: " + parameter.name);
+            model.parameters().push_back(parameter);
+        }
+    } else {
+        imported.emplace(make_graph_session(config.at("graph"), weights, backend, device));
+    }
     if (model.parameters().empty()) throw std::invalid_argument("Training graph has no trainable parameters");
-    const auto session = make_graph_session(config.at("graph"), weights, backend, device);
     Optimizer optimizer(training, model, true);
     std::mt19937 random(seed);
     auto inputs = [&]() {
@@ -87,6 +103,11 @@ int train_graph(const std::filesystem::path& configuration, const RunOptions& op
         }
         return values;
     };
+    auto execute = [&](bool training) {
+        const auto arguments = inputs();
+        if (source) return source->forward(arguments, training, seed);
+        return training ? imported->run_with_grad(arguments) : imported->run(arguments);
+    };
     const std::string loss_name = training.string_or("loss", "loss");
     auto evaluate = [&]() {
         const auto saved = random;
@@ -94,7 +115,12 @@ int train_graph(const std::filesystem::path& configuration, const RunOptions& op
         double loss = 0;
         const int batches = training.int_or("evaluation_batches", 8);
         if (batches <= 0) throw std::invalid_argument("evaluation_batches must be positive");
-        for (int i = 0; i < batches; ++i) loss += session.run(inputs()).at(loss_name).data().at(0);
+        for (int i = 0; i < batches; ++i) {
+            const auto value = execute(false).at(loss_name);
+            if (value.numel() != 1 || !std::isfinite(value.data().at(0)))
+                throw std::runtime_error("Graph evaluation requires a finite scalar loss");
+            loss += value.data().at(0);
+        }
         random = saved;
         return loss / batches;
     };
@@ -103,7 +129,7 @@ int train_graph(const std::filesystem::path& configuration, const RunOptions& op
     const auto start = std::chrono::steady_clock::now();
     for (int step = 0; step < steps; ++step) {
         for (auto& parameter : model.parameters()) parameter.value.zero_grad();
-        auto result = session.run_with_grad(inputs());
+        auto result = execute(true);
         auto loss = result.at(loss_name);
         if (loss.numel() != 1 || !loss.requires_grad()) throw std::invalid_argument("Training loss must be a differentiable scalar");
         const float value = loss.data().at(0);
@@ -117,10 +143,8 @@ int train_graph(const std::filesystem::path& configuration, const RunOptions& op
         }
     }
     const double final = evaluate();
-    if (training.bool_or("require_loss_decrease", false) && !(final < initial))
-        throw std::runtime_error("Graph evaluation loss did not decrease; outputs were not replaced");
     const Json& output = config.at("output");
-    const auto evaluated = session.run(inputs());
+    const auto evaluated = execute(false);
     for (const Json& file : output.at("tensors").array()) {
         const auto path = root / std::filesystem::u8path(file.at("file").string());
         NamedTensors selected;

@@ -59,26 +59,27 @@ struct TemporaryDirectory {
 };
 
 elman::Json token_definition() {
-  return elman::Json::parse(R"({
-    "format":"elman.model","version":2,"name":"TokenLookupFixture",
-    "task":"language_modeling","output_features":8,
-    "inputs":[{"name":"input","dtype":"int32","shape":[-1,3]}],
-    "outputs":[{"name":"output","value":"lookup","dtype":"float32","shape":[-1,3,8]}],
-    "layers":[{"name":"weight","class_name":"Parameter","config":{"shape":[8,8]},"inputs":[]},
-      {"name":"lookup","class_name":"embedding","config":{},"inputs":["input","weight"]}]
-  })");
+  return elman::parse_model_definition(R"(
+    model(name = "TokenLookupFixture", task = "language_modeling", output_features = 8);
+    function main(input : Tensor([-1, 3], dtype = Int32)) -> Tensor([-1, 3, 8]) {
+      weight = Parameter(shape = [8, 8]);
+      return embedding(input, weight);
+    }
+  )", "model.graph");
 }
 elman::Json affine_definition(bool regression) {
-  auto result = elman::Json::parse(R"({
-    "format":"elman.model","version":2,"name":"AffineFixture","task":"classification",
-    "parameters":{"input_features":2,"classes":2},"output_features":"$classes",
-    "inputs":[{"name":"input","dtype":"float32","shape":[-1,"$input_features"]}],
-    "outputs":[{"name":"output","value":"dense","dtype":"float32","shape":[-1,"$classes"]}],
-    "layers":[{"name":"dense","class_name":"Linear",
-      "config":{"in_features":"$input_features","out_features":"$classes"},"inputs":["input"]}]
-  })").object();
-  result["task"] = regression ? "regression" : "classification";
-  return result;
+  const std::string source = std::string("model(name = \"AffineFixture\", task = \"") +
+      (regression ? "regression" : "classification") + R"(", output_features = 2);
+    function main(input : Tensor([-1, 2])) -> Tensor([-1, 2]) {
+      dense = Linear(input, in_features = 2, out_features = 2);
+      return dense;
+    }
+  )";
+  return elman::parse_model_definition(source, "model.graph");
+}
+void write_model(const elman::Json& definition, const std::filesystem::path& path) {
+  std::ofstream output(path);
+  output << definition.at("sources").at(definition.at("entry").string()).string();
 }
 elman::TrainingState state_for(const elman::Model& model) {
   elman::TrainingState result;
@@ -154,13 +155,13 @@ void affine_tests() {
   using namespace elman;
   for (bool regression : {true, false}) {
     TemporaryDirectory temporary;
-    const std::filesystem::path model_path = temporary.path / "model.json";
+    const std::filesystem::path model_path = temporary.path / "model.graph";
     const std::filesystem::path data_path = temporary.path / "data.csv";
     const std::filesystem::path config_path = temporary.path / "run.json";
     const std::filesystem::path checkpoint_path = temporary.path / "model.elman";
     const std::filesystem::path prediction_path = temporary.path / "predictions.json";
     Json definition = affine_definition(regression);
-    definition.write(model_path.string());
+    write_model(definition, model_path);
     std::unique_ptr<Model> model = create_model(definition, Backend::CPU, 7);
     check(model->regression() == regression, "Affine objective selection");
     check(model->parameters().size() == 2, "Affine parameter count");
@@ -176,18 +177,13 @@ void affine_tests() {
     rejects(
         [&] { model->forward(Tensor::from_int_data({1, 2}, {1, 2}), false); },
         "Affine input dtype");
-    elman::Json::Object bad = definition.object();
-    auto bad_parameters = bad.at("parameters").object();
-    bad_parameters["input_features"] = 0;
-    bad["parameters"] = bad_parameters;
-    rejects([&] { create_model(Json(bad), Backend::CPU); },
-            "Affine invalid feature count");
-    bad = definition.object();
-    bad_parameters = bad.at("parameters").object();
-    bad_parameters["classes"] = regression ? 0 : 1;
-    bad["parameters"] = bad_parameters;
-    rejects([&] { create_model(Json(bad), Backend::CPU); },
-            "Affine invalid output count");
+    rejects([&] { parse_model_definition(R"(
+      function main(x : Tensor([-1, 0])) -> Tensor([-1, 2]) { return x; }
+    )"); }, "Affine invalid feature count");
+    rejects([&] { parse_model_definition(R"(
+      model(task = "classification", output_features = 1);
+      function main(x : Tensor([-1, 2])) -> Tensor([-1, 2]) { return x; }
+    )"); }, "Affine invalid output count");
     save_checkpoint(checkpoint_path.string(), *model, definition,
                     state_for(*model));
     {
@@ -198,7 +194,7 @@ void affine_tests() {
         {"format", "elman.training"},
         {"version", 1},
         {"model_name", model->name()},
-        {"model", "model.json"},
+        {"model", "model.graph"},
         {"backend", "cpu"},
         {"training", Json::Object{{"seed", 7}}},
         {"data",
@@ -337,14 +333,14 @@ void checkpoint_tests() {
 void inference_tests() {
   using namespace elman;
   TemporaryDirectory temporary;
-  const std::filesystem::path definition_path = temporary.path / "model.json";
+  const std::filesystem::path definition_path = temporary.path / "model.graph";
   const std::filesystem::path data_path = temporary.path / "samples.csv";
   const std::filesystem::path checkpoint_path = temporary.path / "weights.elman";
   const std::filesystem::path configuration_path = temporary.path / "run.json";
   const std::filesystem::path prediction_path = temporary.path / "predictions.json";
 
   elman::Json definition = token_definition();
-  definition.write(definition_path.string());
+  write_model(definition, definition_path);
   std::unique_ptr<Model> model = create_model(definition, Backend::CPU, 7);
   save_checkpoint(checkpoint_path.string(), *model, definition,
                   state_for(*model));

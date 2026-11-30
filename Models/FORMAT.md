@@ -1,199 +1,241 @@
-# Elman model graphs, version 2
+# ElmanGraph
 
-The model files are executable layer DAGs. `create_model` constructs the graph
-without dispatching on architecture names. `architecture` is descriptive metadata;
-`task` selects classification, regression or language-modeling dataset semantics.
-The four shipped definitions use the same graph/module runtime and optimizer path.
+ElmanGraph is Elman's model language. Model files use the `.graph` extension and
+compile into an ordered, typed C++ DAG. The same DAG executes native operators,
+trainable layers, automatic differentiation, kernel fusion and inference.
 
-The design follows the separation of layer configuration, connections and weights
-in [Keras serialization](https://keras.io/guides/serialization_and_saving/) and the
-[Functional API](https://keras.io/guides/functional_api/). This is an Elman format,
-not a Keras file. Native tensor layouts and native kernal semantics apply.
+## Functions and model boundaries
 
-## Model contract
-
-* `format`: `elman.model`; `version`: `2`.
-* `name`: checkpoint identity. `architecture`: optional descriptive string.
-* `task`: `classification`, `regression`, or `language_modeling`.
-* `output_features`: class count, regression width or vocabulary size.
-* `parameters`: optional JSON configuration variables, not learned tensors.
-* `inputs`: named ports with `name`, `dtype`, and full `shape`, including batch.
-  `-1` is dynamic. A dynamic non-batch dimension needs a positive `sample_shape`
-  for the CSV trainer. `max_shape` bounds dynamic dimensions, e.g. GPT2 context.
-* `outputs`: named ports with `name`, `value`, `dtype` and full `shape`.
-* `layers`: layer instances and their connections.
-
-`$name` substitutes a configuration variable recursively. Numeric expressions
-`{"product":[...]}`, `{"quotient":[a,b]}` and `{"sqrt":x}` describe dependent
-dimensions/scales. Cyclic variable references are rejected. Integer constructor
-arguments must resolve to integers. Parameters can be changed without editing C++.
-
-## Layers and connections
-
-Each layer has `name`, `class_name`, optional `config`, `inputs`, and optional
-`outputs`. The default output value name is the layer name. Inputs reference graph
-values; multiple consumers create branches. Explicit output lists expose `split`,
-`sort` and recurrent kernal outputs. The loader sorts the DAG and rejects cycles,
-unresolved references, duplicate names, unknown kernals/config fields and invalid
-port counts. Native kernals validate tensor dimensions and dtype constraints at
-execution. Model boundary shapes/dtypes are checked on every call.
-
-Layer names cannot contain dots. Dots separate nested module names in checkpoints.
-`@layer.weight` references a registered parameter in the current graph, including
-nested paths. Multiple uses share the same tensor and accumulate gradients once.
-The GPT2 definition alternatively uses a zero-input `Parameter` layer as a value
-consumed by both embedding lookup and the output projection.
-
-`Graph` is a nested DAG: its config has `inputs`, `outputs` (lists of local value
-names), and `layers`. Outer ports map positionally onto these local ports.
-
-`Sequence` (alias `Sequential`) is a one-input/one-output graph. Omitted connections
-chain each child to the previous result. Config `repeat` instantiates independent
-copies, with stable indexed names; it does not share weights or implement a recurrent
-loop. For repeated sequences use implicit connections between children, and put
-explicit local branches inside a nested `Graph`, as GPT2 does. A recurrent temporal
-state is represented by explicit `state` input/output ports and recurrent kernals.
-
-## Reusable nested JSON
-
-The root `definitions` object holds reusable JSON Graph/Sequence templates. A
-`Subgraph` instance supplies a `ref` and optional configuration `parameters`:
-
-```json
+```text
+function add(a, b)
 {
-  "definitions": {
-    "TransformerBlock": {"$include": "Modules/TransformerBlock.json"}
-  },
-  "layers": [
-    {
-      "name": "block",
-      "class_name": "Subgraph",
-      "inputs": ["hidden"],
-      "config": {
-        "ref": "TransformerBlock",
-        "parameters": {"embedding_dim": 768, "num_heads": 12}
-      }
-    }
-  ]
+    return a + b;
+}
+
+function main(x1 : Tensor([-1, 2, 2], dtype = Float32),
+              x2 : Tensor([-1, 2, 2], dtype = Float32))
+    -> (output : Tensor([-1, 2, 2], dtype = Float32))
+{
+    return add(x1, x2);
 }
 ```
 
-This is a fragment; the surrounding graph declares `hidden` and its output. The
-definition value may instead be an inline object with `class_name`, `parameters`
-and `config`, keeping the entire model in one JSON file. Template `parameters`
-declare accepted arguments and defaults; `null` declares a required argument.
-Arguments are resolved in the caller's scope, then the template is expanded in its
-own local scope. Undeclared and missing arguments are rejected. Templates can call
-other templates from the root `definitions`, but recursive references are rejected.
-Each instance owns independent parameters; references do not imply weight sharing.
-Expansion preserves the instance's name, connections and nested parameter paths.
+A program has exactly one `main`. Every main input and output has an explicit
+`Tensor` annotation. A single unnamed return type, `-> Tensor(...)`, names the
+output `output`. Multiple named outputs use `-> (a : Tensor(...), b : Tensor(...))`
+and `return a, b;`. Port order is declaration order. Input names must match at
+execution. Dtypes, ranks, fixed dimensions and bounds are checked on each call.
 
-`{"$include":"relative/path.json"}` embeds any JSON value. Paths are relative to
-the containing file, including nested includes. An include object cannot have other
-fields; missing files, include cycles and excessive nesting are rejected. Use
-`read_model_definition(path)` before `create_model` when loading files. The training
-and inference entry points do this automatically. In-memory `create_model(Json)`
-accepts inline definitions without filesystem access. Checkpoints receive the
-embedded definition, so the stored model contract contains the included JSON rather
-than depending on its path. The usual definition-equality check still protects
-against loading a checkpoint after changing a subgraph.
+`-1` means a dynamic dimension. Other dimensions must be positive integers; `[]`
+is a scalar. `max_shape` optionally bounds dimensions. Tensor types describe only
+execution contracts; training window sizes do not belong in the type:
 
-`Modules/TransformerBlock.json` defines the causal pre-normalization block used by
-GPT2 (self-attention, two residual connections and GELU feed-forward network).
-`GPT2.json` supplies its parameters and repeats the template using Sequence.
-
-`Linear` owns `[out_features,in_features]` weights. `Conv2d` uses NCHW inputs and
-OIHW weights. Stateful normalization uses registered persistent buffers. `reshape`
-accepts `0` to copy the corresponding input dimension and one `-1` to infer a size.
-`split_heads`/`merge_heads`, `position_ids`, `causal_mask` and `embedding` provide
-dynamic sequence primitives without embedding a transformer model in C++.
-Zero-input `constant`, `zeros`, `ones`, `normal` and `uniform` kernals construct
-non-trainable values; `Parameter` registers a trainable weight instead.
-
-## Kernal catalog
-
-`Kernals.json` is the unified catalog:
-
-* `entries`:  tensor-only kernals, trainable layers and composition primitives
-  available as version-2 `class_name` values. Entries declare named tensor operands,
-  optional/variadic operands, outputs, configuration types/defaults and port counts.
-  `backend`, `seed`, and `training` are supplied by the execution context.
-* `imported_graph_kernals`: the existing version-1 `elman.graph` importer dialect
-  (ONNX/Keras/Torch aliases), with input/output arities. It retains its own attribute
-  conventions and runtime checks; these aliases are not version-2 layer names.
-* `native_interfaces`: typed C++ APIs requiring objects such as `QuantizedTensor`,
-  `PagedAttentionMap` or sampling state, and inference layer wrappers. These are
-  documented native interfaces, not falsely advertised as tensor-only bindings.
-
-Every tensor input/output has a `shape` array listing its axis sizes in order.
-Symbols are local to one kernal signature; the same symbol means the same size.
-For example, matrix multiplication is `[M,N] x [N,K] -> [M,K]`: both inputs share
-the contracted dimension `N`, while the output retains `M` and `K`.
-
-The batched `matmul` signature is:
-
-```json
+```text
+function main(tokens : Tensor([-1, -1], dtype = Int32,
+                               max_shape = [-1, 256]))
+    -> Tensor([-1, -1, 65])
 {
-  "inputs": [
-    {"name": "a", "shape": ["...batch_a", "M", "N"]},
-    {"name": "b", "shape": ["...batch_b", "N", "K"]}
-  ],
-  "outputs": [{"name": "output", "shape": ["...batch", "M", "K"]}]
+    weight = Parameter(shape = [65, 32]);
+    hidden = embedding(tokens, weight);
+    return linear(hidden, weight);
 }
 ```
 
-Here `batch = broadcast(batch_a, batch_b)`. An empty batch prefix gives ordinary
-matrix multiplication; `[2,3] x [3,4] -> [2,4]`. `...name` expands a dimension
-list of any length, including zero. For example, ReLU uses `["...dims"]` on both
-ports to preserve all dimensions. `[]` means a scalar, `[N]` a vector, and
-fixed integers specify fixed sizes. Each array element may also express a single
-axis size, such as `H*W` or `config.features`; `...config.shape` expands an entire
-configured dimension list.
+`Float32` denotes Float32 tensor storage and is the default dtype. `Float16`,
+`Float64`, `Int32`, `Int64` and native lowercase dtype names are also accepted.
+The misleading `TF32` storage alias is not supported. CUDA matrix computation
+precision is configured separately by the training `matmul_precision` setting
+(`fp32` or `tf32`); it never changes the Tensor storage type.
 
-`shape_constraints` explains broadcasting, derived dimensions and conditional
-shapes. `shape_alternatives` lists additional supported shapes, such as vector
-operands of `matmul` or a retained size-one reduction axis. Native object/enum
-arguments without tensor dimensions use `null`. These are descriptive dimension
-contracts, not a shape-expression evaluator: native kernals and model ports
-still validate runtime shapes. The catalog's `shape_notation` records the notation.
+Training input dimensions are supplied independently in the training configuration:
 
-The catalog covers public tensor/layer APIs, not private backend kernels or their
-backward dispatch implementations. Native backend/dtype/autograd restrictions still
-apply, including inference-only operations. CMake embeds the catalog in the library
-so deployment does not depend on the current directory. Adding an implementation
-requires a C++ kernel/binding;
-JSON cannot invent one.
+```json
+"data": {
+    "format": "character_text",
+    "path": "input.txt",
+    "sample_shape": [256],
+    "train_fraction": 0.9
+}
+```
 
-Catalog version 2 omits redundant defaults. Data ports are `Tensor` by default;
-`variadic: true` denotes a tensor list. Configuration arguments retain their JSON
-types (`integer`, `number`, `boolean`, `string`, `array`, `object`). Native C++
-interfaces retain `cpp_type` for non-Tensor arguments/results such as
-`QuantizedTensor`, scalar values and sampling state.
+`data.sample_shape` omits the batch dimension and must contain positive integers
+matching fixed axes and respecting `max_shape`. Fully static inputs can omit it.
+For language datasets `data.sequence_length` remains a shorthand for the same
+one-axis shape; if both fields are present, they must agree. Dynamic axes require
+an explicit data shape; the model's maximum is not an implicit training setting.
+The same graph can train with `[32]` or `[256]` and infer other legal lengths.
+Sampling defaults to the graph's bounded context and can independently specify
+`sampling.context_length`. An unbounded dynamic graph requires that sampling
+setting. `Tensor(..., sample_shape = ...)` is rejected.
 
-An argument is required when neither `default` nor `default_expression` is present.
-An optional Tensor has `default: null`, meaning the operand may be omitted, not
-that the graph accepts a JSON null as a tensor value. Arity bounds are inferred
-from port lists, defaults and `variadic`; explicit min/max fields only override
-this inference. Missing `config` and `shape_constraints` mean an empty object and
-empty list. These conventions are recorded once under the catalog's `defaults`.
+## Constants, types and expressions
 
-## Training, inference and compatibility
+```text
+const mlp_ratio = 4;
+const dropout = 0.1;
+const explicit_ratio : int = 4;
+const explicit_dropout : float = 0.1;
+const causal = true;
+const objective = "language_modeling";
 
-CSV training uses the existing `elman.training` configuration and single input/output
-interface. General multi-port callers use `GraphModel::forward(TensorMap, ...)`.
-`load_model_session` exposes the declared named ports for inference. Training and
-inference use the same layer graph. Evaluation disables recording and dropout;
-BatchNorm statistics are saved/restored with parameters. Mixed-precision training
-returns floating outputs in the declared boundary dtype through a differentiable
-cast. Checkpoints retain the full definition and reject mismatched definitions.
+function block(x : Tensor, width : int, ratio : int = 4, probability : float = 0.1)
+{
+    const expanded : int = width * ratio;
+    hidden = Linear(x, in_features = width, out_features = expanded);
+    hidden = gelu(hidden);
+    hidden = Dropout(hidden, probability = probability);
+    return Linear(hidden, in_features = expanded, out_features = width);
+}
+```
 
-The old version-1 architecture constructors were removed. Their old checkpoints
-are not silently reinterpreted: parameter names, Linear layout and initialization
-have changed. Start new runs with version-2 definitions. The separate reinforcement
-learning model interfaces and external pretrained model importers retain their
-existing formats.
+Constants use `const name = expression;` with an optional `: type` after the
+name. The initializer determines the value type when the annotation is omitted.
+Supported annotations are `int`, `float`, `bool`, `str` and `array`. An explicit
+`int` requires an exactly integral value within signed 32 bits. Numbers must be
+finite; booleans and strings never implicitly become numbers. Constants are
+immutable and evaluated in declaration order, both at module scope and inside
+functions. The former `const int name = ...;` syntax is rejected.
 
-`Tests/ModelGraphTest.cpp` checks graph branches, gradients, multi-port sessions,
-stateful buffers, subgraphs, kernal catalog validation and malformed graphs using
-synthetic fixtures. `Tests/ModelIO.cpp` covers JSON, datasets, checkpoint integrity
-and inference reports without depending on shipped model definitions.
+Untyped helper arguments are Tensor arguments. Scalar/configuration arguments
+require explicit types. `Tensor` without a shape is a generic helper argument;
+shaped helper annotations enforce their contracts at execution. Helper defaults
+are evaluated in parameter order, using the defining module and earlier parameters. Function
+locals never capture the caller's locals. Each call has an independent namespace.
+
+Assignments infer their result from expressions. Rebinding a local denotes a new
+DAG value, not an in-place tensor write. `+`, `-`, `*`, `/` are elementwise tensor
+operations or compile-time numeric arithmetic. `@` is matrix multiplication.
+Tensor/scalar arithmetic supports either operand order. Unary `+` and `-` and
+parentheses are supported. Multiplication/division bind tighter than addition.
+`sqrt(number)` evaluates a numeric constant; `elman.sqrt(tensor)` calls the kernel.
+Arrays contain compile-time values. Tuples contain tensors and support destructuring:
+
+```text
+q, k, v = split(qkv, size = width, dim = 2);
+values, indices = sort(scores, descending = true);
+```
+
+Statements require semicolons; function/loop bodies require braces. `#` and `//`
+start line comments. Strings use double quotes with JSON-style escape sequences.
+Unknown variables, duplicate arguments, unknown configuration fields, invalid
+arity, missing returns and unreachable statements are errors. Diagnostics carry
+source file, line and column. Tensor-dependent branches, recursion, mutation of
+parameters and arbitrary host-language execution are not part of the language.
+
+## Compile-time assertions
+
+```text
+const embedding_dim = 384;
+const num_heads = 6;
+assert(num_heads > 0);
+assert(embedding_dim % num_heads == 0, "embedding_dim must be divisible by num_heads");
+```
+
+`assert(condition)` and `assert(condition, message)` require a compile-time bool
+and an optional constant string. Assertions can appear at module scope, inside
+functions or inside compile-time loops. Module assertions run during loading;
+function assertions check each call's concrete configuration before execution.
+They create no graph nodes or runtime kernels. False or tensor-dependent conditions
+are compile errors with source location and the optional message. The shipped
+transformer modules validate head counts and divisibility before constructing
+attention operations.
+
+`%` computes the remainder of two exact signed 32-bit integers, rejects zero
+divisors, and follows C++ remainder signs. Comparisons `==`, `!=`, `<`, `<=`, `>`,
+and `>=` produce compile-time bools. `and`, `or` and `not` require bools; `and` and
+`or` short-circuit. Arithmetic binds tighter than comparisons, followed by `not`,
+`and`, and `or`. For range checks write `0 < heads and heads < 16`; Python-style
+chained ordering comparisons are not supported.
+Equality compares values, including array elements, without converting strings or
+booleans to numbers; numeric signed zero compares equal to zero.
+Tensor comparisons use the explicit native operators, for example `elman.eq`.
+
+## Imports, loops and weights
+
+```text
+import "Modules/NanoGPTBlock.graph" as transformer;
+const num_layers = 6;
+
+// Inside main, after constructing the input embedding:
+for i in range(num_layers) {
+    hidden = transformer.NanoGPTBlock(hidden, embedding_dim = 384, num_heads = 6);
+}
+```
+
+Imports are relative to their containing `.graph` file. Each source file has its
+own namespace for constants, functions and imports. `as alias` selects the local
+namespace name; without `as`, the filename stem is used. Imported functions are
+called through the alias and constants are explicitly read as `alias.constant`.
+Neither is injected into the caller's scope. Two modules may both define
+`epsilon`, `dropout`, and `block` without a collision. Function defaults and calls
+resolve in the defining module, never in the importing module. Namespaces can be
+qualified through nested imports, for example `library.attention.block(x)`.
+
+The loader embeds all imported source text into the checkpoint definition and
+processes each path once. Duplicate names within one module, duplicate aliases,
+missing imports and import cycles are errors. An alias cannot shadow `elman`, a
+builtin, a local declaration or another name in its module. Imported files cannot
+declare model metadata. Repeated imports through different aliases share the
+module definition; each function invocation still creates independent layers.
+
+`range(stop)` and `range(start, stop)` use compile-time integer bounds, with an
+exclusive upper bound. Loops unroll during compilation (at most 10,000 iterations).
+The loop index is immutable; declarations inside the loop have iteration scope.
+Rebinding an existing local carries its value to the next iteration. A loop cannot
+return. The compiler also bounds import depth, call depth and expanded DAG size.
+
+Each invocation of `Linear`, `Conv2d`, `LayerNorm`, `BatchNorm2d`, `GroupNorm` or
+`Parameter` owns persistent registered state. Function calls and loop iterations
+create independent instances, with deterministic checkpoint names. To tie weights,
+create one `Parameter` and pass that Tensor to multiple native operations, as the
+shipped language models do for embedding and projection. Gradients accumulate into
+that single parameter. Evaluation disables dropout and autograd; persistent
+normalization buffers survive checkpoints.
+
+## Exported native operators
+
+`Kernals.graph` declares the tensor-only native operators and trainable layers.
+Its `extern function` signatures are embedded into the library at build time;
+model execution does not read the catalog from the working directory. The catalog
+is the source of argument names, arity, configuration types/defaults and enums.
+Model files cannot introduce new extern implementations.
+
+Native tensor operands may be positional or named. Configuration arguments are
+keyword-only. Positional arguments cannot follow named arguments. Optional tensor
+operands may be omitted at the end; variadic inputs accept multiple tensors or a
+Tensor tuple. Variadic outputs such as `split` require explicit destructuring to
+establish the output count. Direct calls use `relu(x)` or `elman.relu(x)`; the
+qualified form bypasses a same-named user function. Nested native namespaces use
+dots, for example `elman.flux2.apply_rotary(heads, table)`.
+
+Symbolic dimension strings in extern signatures document native shape contracts;
+the native kernels enforce actual operand shape, backend and dtype restrictions.
+Native APIs requiring non-Tensor C++ objects and external model-import aliases
+remain separate interfaces.
+
+## Model metadata and persistence
+
+```text
+model(name = "nanoGPT", architecture = "nanogpt", task = "language_modeling",
+      output_features = 65,
+      characters = "\n !$&',-.3:;?ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
+```
+
+The optional `model(...)` declaration supplies training/checkpoint identity and
+dataset semantics. Tasks are `regression`, `classification`, and
+`language_modeling`; `characters` enables the character tokenizer. Without the
+declaration the model is named `Graph`, has regression semantics, and infers its
+output width from the first result's final static dimension (or 1).
+
+`read_model_definition(path)` loads and compiles a file. `parse_model_definition`
+compiles an in-memory source string. `create_model` consumes the resulting source
+bundle; `GraphModel::forward(TensorMap, ...)` exposes all main ports. Inference,
+training and checkpoint loading use the same compiled program.
+
+Training configurations, metrics, graph inspection reports and checkpoint metadata
+retain their existing JSON containers. They do not describe executable ElmanGraph
+model layers. The former version-2 JSON model reader, `$include`, `$parameter`
+substitution, JSON Graph/Sequence/Subgraph expansion and model files are removed.
+Old model checkpoints are not reinterpreted: source contracts and parameter names
+have changed. Source bundles normalize UTF-8 BOMs and line endings, embed imports,
+and reject checkpoint definition mismatches.

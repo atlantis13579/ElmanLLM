@@ -30,7 +30,7 @@ const Json& kernal_catalog() {
     };
     std::string text;
     for (const char* chunk : chunks) text += chunk;
-    return Json::parse(text);
+    return language::parse_catalog(text);
   }();
   return catalog;
 }

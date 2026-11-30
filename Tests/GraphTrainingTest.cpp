@@ -43,14 +43,15 @@ void training(Backend backend,const std::filesystem::path& directory) {
       "inputs":{"target":{"tensor":"target"}},
       "graph":{"inputs":{"target":{"value":"input","shape":[1]}},"outputs":{"loss":{"shape":[]}},
         "nodes":[{"op":"MSELoss","inputs":["w","input"],"output":"loss"}]},
-      "training":{"steps":150,"learning_rate":0.08,"evaluation_batches":1,"log_every":150,"require_loss_decrease":true},
+      "training":{"steps":150,"learning_rate":0.08,"evaluation_batches":1,"log_every":150},
       "output":{"metrics":"metrics.json","tensors":[{"file":"weights.npy","values":{"w":"w"}}]}
     })");
     config.write((directory/"job.json").u8string());
     RunOptions options;options.backend=backend_name(backend);train_graph(directory/"job.json",options);
     const auto values=load_tensor_archive(directory/"weights.npy",Backend::CPU).at("input").data();
     check(std::abs(values[0]-2)<0.01f,"JSON optimizer did not fit the parameter");
-    const auto metrics=Json::read(directory/"metrics.json");check(metrics.at("final_loss").number()<1e-4,"JSON evaluation loss is incorrect");
+    const auto metrics=Json::read(directory/"metrics.json");
+    check(metrics.at("final_loss").number()<1e-4,"JSON evaluation loss is incorrect");
     for(auto dtype:{DType::Float32,DType::Float64,DType::Int32,DType::Int64}) {
         const auto input=cast(Tensor::from_data({2,2},{1,-2,3,4}),dtype);io::save_npy(directory/"roundtrip.npy",input);
         const auto output=load_tensor_archive(directory/"roundtrip.npy",Backend::CPU).at("input");

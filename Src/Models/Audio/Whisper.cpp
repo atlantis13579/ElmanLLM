@@ -181,7 +181,8 @@ WhisperMemory Whisper::prepare_memory(const Tensor& encoded) const {
 }
 
 WhisperOutput Whisper::decode(const std::vector<int32_t>& tokens, const WhisperMemory& memory, const WhisperCache* past,
-                              const std::vector<std::pair<int, int>>& alignment_heads) const {
+                              const std::vector<std::pair<int, int>>& alignment_heads,
+                              const std::function<bool(int, int)>& progress) const {
     const auto& c = config();
     const int offset = past ? past->length : 0;
     require(offset >= 0 && offset < c.text_context && !tokens.empty() && tokens.size() <= size_t(c.text_context - offset),
@@ -203,6 +204,7 @@ WhisperOutput Whisper::decode(const std::vector<int32_t>& tokens, const WhisperM
     result.cache.layers.resize(c.text_layers);
     std::vector<Tensor> alignment(alignment_heads.size());
     for (int i = 0; i < c.text_layers; ++i) {
+        if (progress && !progress(i, c.text_layers)) throw std::runtime_error("Whisper decoding cancelled");
         const Block& block = impl_->decoder[i];
         value = impl_->self_attention(value, block, c.text_heads, past ? &past->layers[i] : nullptr,
                                      result.cache.layers[i], true, offset);
