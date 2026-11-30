@@ -40,14 +40,10 @@ differentiation, model training, checkpoint loading, and inference.
 
 - Dataflow analysis groups compatible FP32 pointwise operations and trailing-axis
   reductions in forward and backward execution to reduce dispatch overhead and
-  intermediate memory traffic. Tensors needed by autograd or external readers
-  remain materialized.
+  intermediate memory traffic.
 - CUDA generates fused kernels and compiles them with NVRTC; Metal combines
   compatible operations into connected MPSGraph regions for Apple's compiler.
   Compiled programs are cached for reuse.
-- Fusion and first-use numerical verification are enabled by default. Unsupported
-  operations use ordinary execution; compilation failures or verification
-  mismatches also fall back to the original kernals.
 
 ### Training
 
