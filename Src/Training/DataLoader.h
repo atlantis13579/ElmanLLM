@@ -4,7 +4,7 @@
 #include <utility>
 #include <vector>
 
-#include "Core/Tensor.h"
+#include "Core/tensor.h"
 #include "Training/Sampler.h"
 
 namespace elman {

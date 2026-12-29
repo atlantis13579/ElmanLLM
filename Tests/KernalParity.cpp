@@ -1,9 +1,10 @@
+#include "Kernals/OperatorContracts.h"
 #include "Core/AllocationPool.h"
 #include "Core/LocalFunction.h"
 #include "Core/Execution.h"
 #include "Core/TensorDispatch.h"
 #include "Inference/LLM/PagedAttention.h"
-#include "IO/Json.h"
+#include "IO/json.h"
 #include "Backends/MetalDTypeSupport.h"
 #include "KernalFixture.h"
 
@@ -21,7 +22,7 @@ using fixture::shape;
 
 const std::set<std::string> registered = {
     // These kernals are routed by operand dtype before table lookup.
-    "angle", "complex", "conj", "float64_fma", "imag", "real", "sgn", "tanh",
+    "angle", "complex", "conj", "float64_fma", "imag", "real", "sgn", "index_select_backward",
 #define ELMAN_CPU_KERNEL(operation) #operation,
 #define ELMAN_CPU_KERNEL4(operation) #operation,
 #include "Kernals/cpu_dispatch.inc"
@@ -69,10 +70,16 @@ void check_metal_dtype_contract(const Json& test, const std::string& op) {
         if (present) p.v[KernelParams::input_dtype_slot(slot)] = int(inputs[i].at("type").integer());
     }
     LocalFunction validate{[&] { metal::validate_kernal_dtypes(op,p); }};
-    if (test.contains("metal_error")) check_rejection(test.at("metal_error").string(),validate);
-    else {
+    const bool registered_on_metal = metal_kernels.count(std::string(canonical_kernel(op))) != 0;
+    if (test.contains("metal_error")) {
+        check_rejection(test.at("metal_error").string(), validate);
+    } else {
+        // Private CPU/CUDA stages use ordinary dtypes. The Metal run checks
+        // their exact dispatch rejection separately from the dtype contract.
         validate();
-        if (!metal_kernels.count(op)) throw std::runtime_error("Missing Metal kernel for " + op);
+        if (registered_on_metal == test.contains("metal_dispatch_error")) {
+            throw std::runtime_error("Unexpected Metal registration for " + op);
+        }
     }
 }
 
@@ -304,8 +311,9 @@ int main(int argc, char** argv) {
                     ++rejected;
                 } else {
                     const Tensor reference = run_case(test,op,Backend::CPU);
-                    if (target == Backend::Metal && test.contains("metal_error")) {
-                        check_rejection(test.at("metal_error").string(),[&] { run_case(test,op,target); });
+                    if (target == Backend::Metal && (test.contains("metal_error") || test.contains("metal_dispatch_error"))) {
+                        const char* reason = test.contains("metal_error") ? "metal_error" : "metal_dispatch_error";
+                        check_rejection(test.at(reason).string(), [&] { run_case(test,op,target); });
                         ++rejected;
                     } else if (target != Backend::CPU) {
                         compare(reference,run_case(test,op,target),test.bool_or("complex_math",false));

@@ -15,12 +15,12 @@ Tensor ProjectionWeight::materialize(const Tensor& workspace) const {
 }
 Tensor ProjectionWeight::linear(const Tensor& input, const Tensor& bias, const Tensor& workspace) const {
     if (!affine.defined()) return elman::linear(input, dense, bias);
-    return affine.linear(input, bias, contiguous_view(workspace, affine.shape()));
+    return affine.linear(input, bias, workspace.defined() ? contiguous_view(workspace, affine.shape()) : Tensor{});
 }
 Tensor ProjectionWeight::packed_linear(const Tensor& input, const std::vector<int>& widths,
                                        const Tensor& bias, const Tensor& workspace) const {
     if (!affine.defined()) return elman::packed_linear(input, dense, widths, bias);
-    return affine.packed_linear(input, widths, bias, contiguous_view(workspace, affine.shape()));
+    return affine.packed_linear(input, widths, bias, workspace.defined() ? contiguous_view(workspace, affine.shape()) : Tensor{});
 }
 Tensor ProjectionWeight::embedding(const Tensor& indices, DType dtype) const {
     return affine.defined() ? affine.embedding(indices, dtype) : index_select(dense, 0, indices);

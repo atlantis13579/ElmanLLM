@@ -1,5 +1,8 @@
-#include "Backend.h"
+#include "Kernals/OperatorContracts.h"
+#include "backend.h"
 #include "Kernals/sdpa.h"
+#include "Kernals/sort_params.h"
+#include "Kernals/attributes.h"
 #include "Core/LocalFunction.h"
 #include "Core/TensorDispatch.h"
 #include "Backends/MetalDTypeSupport.h"
@@ -177,20 +180,25 @@ BufferPtr detail::allocate_dispatch_output(const std::string& op, Backend backen
     // These kernels write every output element. Keep zero-initialized storage for
     // accumulation kernels, packed formats, and raw calls with missing operands.
     static const std::unordered_map<std::string_view, size_t> full_writes = {
-      {"abs",1},{"add",2},{"cast",1},{"copy",1},{"cos",1},{"div",2},{"dropout",1},{"eq",2},
-      {"exp",1},{"ge",2},{"gelu",1},{"gt",2},{"le",2},{"leaky_relu",1},{"log",1},{"lt",2},
+#define ELMAN_POINTWISE(label, name) {#name, 1},
+#define ELMAN_COMPOSITE(label, name)
+#include "Kernals/UnaryOperations.inc"
+#undef ELMAN_COMPOSITE
+#undef ELMAN_POINTWISE
+      {"add",2},{"cast",1},{"copy",1},{"cos",1},{"div",2},{"dropout",1},{"eq",2},
+      {"ge",2},{"gt",2},{"le",2},{"leaky_relu",1},{"lt",2},
       {"logical_and",2},{"logical_not",1},{"logical_or",2},{"maximum",2},{"minimum",2},{"mul",2},
-      {"ne",2},{"normal",0},{"pow",2},{"relu",1},{"rsqrt",1},{"sign",1},{"silu",1},{"silu_mul",2},
-      {"sin",1},{"sqrt",1},{"sub",2},{"swish",1},{"uniform",0},{"where",3},
+      {"ne",2},{"normal",0},{"pow",2},{"sign",1},{"silu_mul",2},
+      {"sin",1},{"sub",2},{"swish",1},{"uniform",0},{"where",3},
       {"amax",1},{"amin",1},{"attention_softmax",2},{"log_softmax",1},{"max",1},{"mean",1},
       {"min",1},{"prod",1},{"softmax",1},{"sum",1},{"expand",1},{"gather",2},{"permute",1},
       {"repeat",1},{"reshape",1},{"slice",1},{"split",1},{"squeeze",1},{"transpose",1},
       {"tril",1},{"triu",1},{"unsqueeze",1},{"argsort",1},{"avg_pool2d",1},{"max_pool2d",1},
-      {"concat",2},{"index_select",2},{"index_copy",3},{"scatter_source_grad",2},{"cumsum",1},
+      {"concat",2},{"index_select",2},{"index_select_grad",2},{"index_copy",3},{"scatter",3},{"scatter_source_grad",2},{"cumsum",1},
       {"cumsum_backward",1},{"conv2d",3},{"conv2d_input_grad",2},{"conv2d_weight_grad",2},
       {"addmm",3},{"linear",2},{"packed_linear",2},{"matmul",2},{"bmm",2},
       {"layer_norm",3},{"batch_norm",3},{"rms_norm",2},{"rotary_embedding",3},{"tiled_attention",4},
-      {"complex",2},{"conj",1},{"real",1},{"imag",1},{"angle",1},{"sgn",1},{"tanh",1},
+      {"complex",2},{"conj",1},{"real",1},{"imag",1},{"angle",1},{"sgn",1},
       {"float64_fma",3},{"optimizer_step",4},{"optimizer_stats",4},{"slice_grad",1}
     };
     const auto it = full_writes.find(op);
@@ -327,15 +335,151 @@ std::vector<uint8_t> backend_download_raw(const BufferPtr& buffer) {
   if (!function) throw std::runtime_error("Raw download backend unavailable");
   return function(buffer);
 }
+namespace {
+// Segment writes and indexed reductions use source-derived offsets. Check
+// the full descriptor before converting operands or dispatching a kernel.
+void validate_dense_operands(const BufferPtr& output, const std::vector<BufferPtr>& inputs,
+                             const KernelParams& p, int arity, bool allow_in_place_base = false) {
+  if (inputs.size() < size_t(arity) || inputs.size() > 4 || p.output_count() != int(output->count)) {
+    throw std::invalid_argument("Invalid dense operation arguments");
+  }
+  for (int i = -1; i < int(inputs.size()); ++i) {
+    if (i >= arity) {
+      if (inputs[i]) {
+        throw std::invalid_argument("Unexpected dense operand");
+      }
+      continue;
+    }
+    const BufferPtr& buffer = i < 0 ? output : inputs[i];
+    const KernelInput slot = i < 0 ? KernelInput::A : KernelInput(i);
+    const int rank = i < 0 ? p.output_rank() : p.input_rank(slot);
+    if (!buffer || rank < 0 || rank > 8) {
+      throw std::invalid_argument("Missing dense operand or invalid rank");
+    }
+    size_t count = 1;
+    for (int d = rank - 1; d >= 0; --d) {
+      const int length = i < 0 ? p.output_shape(d) : p.input_shape(slot, d);
+      if (length < 0 || (length && count > size_t(INT32_MAX) / length) ||
+          (i >= 0 && p.input_stride(slot, d) != int(count))) {
+        throw std::invalid_argument("Invalid contiguous layout");
+      }
+      count *= length;
+    }
+    if (count != buffer->count) {
+      throw std::invalid_argument("Dense operand shape differs from storage");
+    }
+    if (i >= 0 && output->bytes && buffer->bytes) {
+      const uintptr_t dest = reinterpret_cast<uintptr_t>(output->raw_pointer());
+      const uintptr_t src = reinterpret_cast<uintptr_t>(buffer->raw_pointer());
+      if (allow_in_place_base && i == 0 && dest == src && output->bytes == buffer->bytes &&
+          output->dtype == buffer->dtype) {
+        continue;
+      }
+      if (dest <= src ? src - dest < output->bytes : dest - src < buffer->bytes) {
+        throw std::invalid_argument("Overlapping dense operation buffers");
+      }
+    }
+  }
+}
+
+void validate_gradient_shape(const std::string& op, const BufferPtr& output,
+                             const std::vector<BufferPtr>& inputs, const KernelParams& p) {
+  const bool product = op == "reduce_grad";
+  const bool selection = op == "index_select_grad";
+  validate_dense_operands(output, inputs, p, product ? 3 : 2);
+  const int rank = p.output_rank(), axis = p.attribute(0);
+  if (p.input_rank(KernelInput::A) != rank || axis < (product ? -1 : 0) || axis >= rank) {
+    throw std::invalid_argument("Invalid gradient rank or axis");
+  }
+  if (product) {
+    const int keep = p.attribute(1);
+    if ((keep != 0 && keep != 1) || !is_compute_float(inputs[1]->dtype) || !is_compute_float(inputs[2]->dtype)) {
+      throw std::invalid_argument("Invalid product gradient operands");
+    }
+    const int reduced_rank = keep ? rank : axis < 0 ? 0 : rank - 1;
+    if (p.input_rank(KernelInput::B) != reduced_rank || p.input_rank(KernelInput::C) != reduced_rank) {
+      throw std::invalid_argument("Invalid product reduction rank");
+    }
+  } else if (p.input_rank(KernelInput::B) != (selection ? 1 : rank)) {
+    throw std::invalid_argument("Invalid gradient index rank");
+  }
+  int reduced = 0;
+  for (int d = 0; d < rank; ++d) {
+    const int length = p.input_shape(KernelInput::A, d);
+    if (product) {
+      if (length != p.output_shape(d)) {
+        throw std::invalid_argument("Product gradient shape differs from input");
+      }
+      const bool collapsed = axis < 0 || d == axis;
+      if (collapsed && !p.attribute(1)) {
+        continue;
+      }
+      const int expected = collapsed ? 1 : length;
+      if (p.input_shape(KernelInput::B, reduced) != expected || p.input_shape(KernelInput::C, reduced) != expected) {
+        throw std::invalid_argument("Invalid product gradient reduction shape");
+      }
+      ++reduced;
+    } else if (selection) {
+      if (length != (d == axis ? p.input_shape(KernelInput::B, 0) : p.output_shape(d))) {
+        throw std::invalid_argument("Selection gradient shape mismatch");
+      }
+    } else if (p.input_shape(KernelInput::B, d) != length || (d != axis && length > p.output_shape(d))) {
+      throw std::invalid_argument("Gather gradient shape mismatch");
+    }
+  }
+}
+
+void cast_buffer(const BufferPtr& destination, const BufferPtr& source) {
+  KernelParams p{};
+  const int count = int(source->count);
+  p.v[KernelParams::kOutputCountSlot] = count;
+  p.v[KernelParams::kOutputRankSlot] = 1;
+  p.v[KernelParams::kOutputShapeSlot] = count;
+  p.v[KernelParams::kOutputDTypeSlot] = int(destination->dtype);
+  for (KernelInput slot : {KernelInput::A, KernelInput::B, KernelInput::C, KernelInput::D}) {
+    p.v[KernelParams::input_slot(slot)] = -1;
+    p.v[KernelParams::input_dtype_slot(slot)] = -1;
+  }
+  const int a = KernelParams::input_slot(KernelInput::A);
+  p.v[a] = 1;
+  p.v[a + KernelParams::kInputShapeOffset] = count;
+  p.v[a + KernelParams::kInputStrideOffset] = 1;
+  p.v[KernelParams::input_dtype_slot(KernelInput::A)] = int(source->dtype);
+  backend_dispatch("cast", destination, {source}, p);
+}
+} // namespace
+
 void backend_dispatch(const std::string& op, const BufferPtr& output,
                       const std::vector<BufferPtr>& inputs,
                       const KernelParams& params) {
+  const std::string_view canonical = canonical_kernel(op);
+  if (canonical != op) {
+    backend_dispatch(std::string(canonical), output, inputs, params);
+    return;
+  }
   if (!output) {
     throw std::invalid_argument("Undefined output");
   }
   if (output->count > size_t(std::numeric_limits<int>::max()))
     throw std::invalid_argument(op + ": output element count exceeds Int32 indexing");
   if (output->backend == Backend::Metal) metal::validate_kernal_dtypes(op, params);
+  if (op == "axis_write") {
+    const int axis = params.attribute(0);
+    const int offset = params.attribute(1);
+    validate_dense_operands(output, inputs, params, 1);
+    if (inputs[0]->dtype != output->dtype || !is_compute_float(output->dtype) ||
+        params.output_rank() != params.input_rank(KernelInput::A) || axis < 0 || axis >= params.output_rank() ||
+        offset < 0 || inputs[0]->count > output->count) {
+      throw std::invalid_argument("Invalid segment write");
+    }
+    for (int d = 0; d < params.output_rank(); ++d) {
+      const int from = params.input_shape(KernelInput::A, d);
+      const int to = params.output_shape(d);
+      if (from < 0 || to < 0 || (d == axis ? from > to - offset : from != to)) {
+        throw std::invalid_argument("Invalid segment size");
+      }
+    }
+  }
   if (op == "paged_attention") {
     validate_paged_attention(output, inputs, params);
     const BackendOps& implementation = find_backend(output->backend);
@@ -443,6 +587,35 @@ void backend_dispatch(const std::string& op, const BufferPtr& output,
       throw std::invalid_argument("Mixed-backend operation");
     }
   }
+  // These scans use the output as accumulation storage. Autograd already
+  // requests wide gradients. Normalize raw half-precision dispatches too.
+  const bool indexed_gradient = op == "index_select_grad" || op == "gather_grad" || op == "gather_backward";
+  const bool product_gradient = op == "reduce_grad" && params.attribute(kernal_attr::reduction::kGradientKind) == 4;
+  if ((indexed_gradient || product_gradient) && low_indexing == LowPrecisionIndexing::None &&
+      low_reduction == LowPrecisionReduction::None && output->dtype != DType::Float64) {
+    validate_gradient_shape(op, output, inputs, params);
+    if (!is_compute_float(output->dtype) || !is_compute_float(inputs[0]->dtype) ||
+        (indexed_gradient && inputs[1]->dtype != DType::Int32)) {
+      throw std::invalid_argument("Invalid gradient buffer or index dtype");
+    }
+    if (is_narrow_float(output->dtype) || (indexed_gradient && is_narrow_float(inputs[0]->dtype))) {
+      KernelParams wide = params;
+      std::vector<BufferPtr> values = inputs;
+      if (indexed_gradient && is_narrow_float(inputs[0]->dtype)) {
+        values[0] = backend_allocate(output->backend, inputs[0]->count, DType::Float32);
+        cast_buffer(values[0], inputs[0]);
+        wide.v[KernelParams::input_dtype_slot(KernelInput::A)] = int(DType::Float32);
+      }
+      const BufferPtr result = is_narrow_float(output->dtype) ?
+          backend_allocate(output->backend, output->count, DType::Float32) : output;
+      wide.v[KernelParams::kOutputDTypeSlot] = int(DType::Float32);
+      backend_dispatch(op, result, values, wide);
+      if (result != output) {
+        cast_buffer(output, result);
+      }
+      return;
+    }
+  }
   if (low_attention != LowPrecisionAttention::None) validate_low_precision_attention(low_attention, output, inputs, params);
   if (op == "flux_rotary" || op == "flux_modulate" || op == "flux_attention")
     flux2::detail::validate_kernel(op, output, inputs, params);
@@ -477,7 +650,30 @@ void backend_dispatch(const std::string& op, const BufferPtr& output,
   if (low_categorical) validate_low_precision_categorical(output, inputs, params);
   if (low_optimizer) validate_low_precision_optimizer(output, inputs, params);
   if (op == "optimizer_stats") validate_optimizer_stats(output, inputs, params);
-  if (op == "sdpa_weights" || op == "sdpa_gradient") validate_sdpa_stage(op == "sdpa_gradient",output,inputs,params);
+  if (op == "log_sigmoid") {
+    validate_dense_operands(output, inputs, params, 1);
+    if (output->dtype != DType::Float32 || inputs[0]->dtype != DType::Float32 ||
+        output->count != inputs[0]->count) {
+      throw std::invalid_argument("Log sigmoid requires matching Float32 operands");
+    }
+  }
+  if (op == "expert_pair") {
+    const bool flag = inputs.size() > 1 && inputs[1];
+    validate_dense_operands(output, inputs, params, flag ? 2 : 1);
+    if (output->dtype != DType::Float32 || inputs[0]->dtype != DType::Float32 ||
+        params.input_rank(KernelInput::A) != 3 || params.input_shape(KernelInput::A, 2) < 2 ||
+        params.output_rank() != 3 || params.output_shape(0) != 2 ||
+        params.output_shape(1) != params.input_shape(KernelInput::A, 0) ||
+        params.output_shape(2) != params.input_shape(KernelInput::A, 1) ||
+        flag != (params.input_rank(KernelInput::B) >= 0) ||
+        (flag && (inputs[1]->dtype != DType::Bool || inputs[1]->count != 1))) {
+      throw std::invalid_argument("Invalid expert pair score operands");
+    }
+  }
+  if (op == "sdpa_weights" || op == "sdpa_gradient") {
+    validate_dense_operands(output, inputs, params, inputs.size() > 1 && inputs[1] ? 2 : 1);
+    validate_sdpa_stage(op == "sdpa_gradient", output, inputs, params);
+  }
   if (double_matrix != Float64Matrix::None)
     validate_float64_matrix(double_matrix, output, inputs, params);
   if (double_reduction != Float64Reduction::None)
@@ -491,29 +687,43 @@ void backend_dispatch(const std::string& op, const BufferPtr& output,
   if (storage_layout != StorageLayout::None)
     validate_storage_layout(storage_layout, output, inputs, params);
   if (op == "argsort") {
-    void (*const require)(bool, const char*) = [](bool valid, const char* message) { if (!valid) throw std::invalid_argument(message); };
-    require(!inputs.empty() && inputs.size() <= 4 && inputs[0], "Argsort requires one input");
-    for (size_t i = 1; i < inputs.size(); ++i) require(!inputs[i], "Unexpected argsort operand");
-    require(output->dtype == DType::Int32, "Argsort requires Int32 indices");
-    const int rank = params.input_rank(KernelInput::A), axis = params.attribute(0);
-    require(rank >= 1 && rank <= 8 && params.output_rank() == rank, "Invalid argsort rank");
-    require(axis >= 0 && axis < rank, "Invalid argsort axis");
-    require(params.attribute(1) == 0 || params.attribute(1) == 1, "Invalid argsort direction");
-    size_t forward = 1, backward = 1;
+    validate_dense_operands(output, inputs, params, 1);
+    const int rank = params.input_rank(KernelInput::A), axis = params.attribute(kernal_attr::sorting::kAxis);
+    const int direction = params.attribute(kernal_attr::sorting::kDescending);
+    if (output->dtype != DType::Int32 || params.output_rank() != rank || axis < 0 || axis >= rank ||
+        (direction != 0 && direction != 1)) {
+      throw std::invalid_argument("Invalid argsort descriptor");
+    }
+    const int prefix = params.attribute(kernal_attr::sorting::kPrefix);
+    const int width = params.input_shape(KernelInput::A, axis);
+    if (prefix && (prefix < 0 || prefix > width || axis != rank - 1 || inputs[0]->dtype != DType::Float32 ||
+                   (output->backend != Backend::CPU &&
+                    (output->backend != Backend::CUDA || width > kernal_attr::sorting::kBlockWidth)))) {
+      throw std::invalid_argument("Invalid argsort prefix");
+    }
+    size_t forward = 1;
     for (int d = 0; d < rank; ++d) {
       const int length = params.input_shape(KernelInput::A, d);
-      const int reverse = params.input_shape(KernelInput::A, rank - d - 1);
-      require(length >= 0 && reverse >= 0 && params.output_shape(d) == length, "Invalid argsort dimensions");
-      require((length == 0 || forward <= size_t(INT32_MAX) / size_t(length)) &&
-              (reverse == 0 || backward <= size_t(INT32_MAX) / size_t(reverse)), "Argsort dimensions exceed Int32 indexing");
-      require(params.input_stride(KernelInput::A, rank - d - 1) == int(backward), "Invalid argsort contiguous stride");
-      forward *= size_t(length); backward *= size_t(reverse);
+      const int result = prefix && d == axis ? prefix : length;
+      if (params.output_shape(d) != result || (length && forward > size_t(INT32_MAX) / length)) {
+        throw std::invalid_argument("Invalid argsort dimensions");
+      }
+      forward *= size_t(length);
     }
-    require(forward == inputs[0]->count && forward == output->count && params.output_count() == int(forward),
-            "Argsort shape differs from storage");
-    if (output->bytes && inputs[0]->bytes) {
-      const uintptr_t a = reinterpret_cast<uintptr_t>(output->raw_pointer()), b = reinterpret_cast<uintptr_t>(inputs[0]->raw_pointer());
-      require(a <= b ? b - a >= output->bytes : a - b >= inputs[0]->bytes, "Argsort output overlaps its input");
+  }
+  if (op == "scatter") {
+    validate_dense_operands(output, inputs, params, 3, true);
+    const int rank = params.output_rank(), axis = params.attribute(kernal_attr::indexing::kAxis);
+    if (axis < 0 || axis >= rank || inputs[1]->dtype != DType::Int32 || params.input_rank(KernelInput::A) != rank ||
+        params.input_rank(KernelInput::B) != rank || params.input_rank(KernelInput::C) != rank) {
+      throw std::invalid_argument("Invalid scatter descriptor");
+    }
+    for (int d = 0; d < rank; ++d) {
+      const int size = params.input_shape(KernelInput::C, d);
+      if (params.input_shape(KernelInput::A, d) != params.output_shape(d) ||
+          params.input_shape(KernelInput::B, d) != size || (d != axis && size > params.output_shape(d))) {
+        throw std::invalid_argument("Invalid scatter dimensions");
+      }
     }
   }
   if (((op == "sum" || op == "prod" || op == "cumsum") && output->dtype == DType::Int64) || integer_extrema) {

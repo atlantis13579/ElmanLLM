@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Core/Tensor.h"
+#include "Core/tensor.h"
 
 namespace elman {
 class PagedKVCache;
@@ -28,6 +28,9 @@ struct DecoderLayerCache { Tensor key, value; };
 struct DecoderCache {
     std::vector<DecoderLayerCache> layers;
     int length = 0;
+    // Set only by the single-owner decoding loop. Spare rows past length may
+    // be overwritten on append. Public snapshot/fork callers leave this zero.
+    int append_limit = 0;
 };
 struct DecoderOutput {
     Tensor logits;

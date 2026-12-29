@@ -5,10 +5,10 @@
 #include <stdexcept>
 
 #include "Distributed/ProcessGroup.h"
-#include "IO/Checkpoint.h"
+#include "IO/checkpoint.h"
 #include "Models/GraphModel.h"
 #include "Runtime/RunContext.h"
-#include "Training/Trainer.h"
+#include "Training/trainer.h"
 
 using namespace elman;
 namespace {

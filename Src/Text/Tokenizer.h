@@ -6,7 +6,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "IO/Json.h"
+#include "IO/json.h"
 
 namespace elman {
 

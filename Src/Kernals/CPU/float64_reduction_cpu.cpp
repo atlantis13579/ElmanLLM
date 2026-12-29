@@ -9,6 +9,11 @@ void launch_float64_reduction_cpu(Float64Reduction op, uint32_t* out, const uint
     if (op == Float64Reduction::Cumsum || op == Float64Reduction::ReverseCumsum) {
         const int rows = length ? p.output_count() / length : 0;
         for (int row = 0; row < rows; ++row) float64_scan_row(output, input, row, length, inner, op == Float64Reduction::ReverseCumsum);
+    } else if (op == Float64Reduction::Gradient && p.attribute(2) == 4) {
+        const int rows = length ? p.output_count() / length : 0;
+        for (int row = 0; row < rows; ++row) {
+            float64_product_gradient(output, input, reinterpret_cast<const double*>(c), row, length, inner);
+        }
     } else if (op == Float64Reduction::Gradient) {
         for (int i = 0; i < p.output_count(); ++i) output[i] = float64_reduce_gradient(i, input,
             reinterpret_cast<const double*>(b), reinterpret_cast<const double*>(c), p);

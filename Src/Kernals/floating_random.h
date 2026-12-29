@@ -1,5 +1,5 @@
 #pragma once
-#include "Core/Backend.h"
+#include "Core/backend.h"
 
 namespace elman {
 void validate_floating_random(bool normal, const BufferPtr& output,

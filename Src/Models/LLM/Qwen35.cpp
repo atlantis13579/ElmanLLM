@@ -1,3 +1,4 @@
+#include "Inference/LLM/DenseCache.h"
 #include "Models/LLM/Qwen35.h"
 
 #include "Core/Device.h"
@@ -176,7 +177,8 @@ DecoderOutput Qwen35::forward(const Tensor& input_ids, const Tensor& attention_m
     DeviceScope owner(backend(), input_device()); graph::RecordingGuard no_grad;
     const size_t workspace_count = std::max(impl_->layer_workspace, logits == DecoderLogits::None ? size_t(0) : impl_->head_workspace);
     require(workspace_count <= size_t(std::numeric_limits<int>::max()), "weight workspace exceeds indexing range");
-    const Tensor workspace = Tensor::zeros({int(workspace_count)}, backend(), false, dtype());
+    const Tensor workspace = batch == 1 && time == 1 && backend() != Backend::Metal ? Tensor{} :
+        Tensor::zeros({int(workspace_count)}, backend(), false, dtype());
     const Tensor ids = reshape(cast(input_ids, DType::Int32).to(backend(), input_device()), {batch * time});
     Tensor hidden = reshape(impl_->embedding.embedding(ids, dtype()), {batch, time, c.hidden});
     const int rotary = c.rotary_dimensions;
@@ -192,6 +194,9 @@ DecoderOutput Qwen35::forward(const Tensor& input_ids, const Tensor& attention_m
         return rotary == c.head_dim() ? rotated : concat({rotated, slice(tensor, 3, rotary, c.head_dim())}, 3);
     };
     DecoderOutput result; result.cache.length = offset + time; result.cache.layers.resize(c.layers);
+    const int limit = past ? past->append_limit : 0;
+    require(!limit || (limit <= c.max_positions && !trace && !capture_hidden), "Invalid reusable hybrid cache");
+    result.cache.append_limit = limit;
     for (int i = 0; i < c.layers; ++i) {
         const auto& layer = impl_->layers[i]; auto& next = result.cache.layers[i];
         const DecoderLayerCache* previous = past ? &past->layers[i] : nullptr;
@@ -225,10 +230,11 @@ DecoderOutput Qwen35::forward(const Tensor& input_ids, const Tensor& attention_m
             Tensor k = rotate(rms_norm(split_heads(project(layer.key), c.kv_heads, c.head_dim()), layer.key_norm, c.rms_epsilon));
             Tensor v = split_heads(project(layer.value), c.kv_heads, c.head_dim());
             if (previous) {
-                const Shape expected{batch, c.kv_heads, offset, c.head_dim()};
+                const Shape expected{batch, c.kv_heads, previous->key.shape().at(2), c.head_dim()};
                 require(previous->key.shape() == expected && previous->value.shape() == expected &&
                     previous->key.dtype() == dtype() && previous->value.dtype() == dtype(), "invalid full attention cache");
-                k = concat({previous->key, k}, 2); v = concat({previous->value, v}, 2);
+                k = detail::append_cache(previous->key, k, 2, offset, limit);
+                v = detail::append_cache(previous->value, v, 2, offset, limit);
             }
             next = {k, v};
             const Tensor attention = tiled_attention(cast(q, DType::Float32), cast(k, DType::Float32), cast(v, DType::Float32),

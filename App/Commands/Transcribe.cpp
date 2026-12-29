@@ -1,7 +1,7 @@
 #include "Commands/Commands.h"
 
 #include "IO/AtomicFile.h"
-#include "IO/Json.h"
+#include "IO/json.h"
 #include "IO/Wave.h"
 #include "Inference/Audio/WhisperSession.h"
 #include <fstream>

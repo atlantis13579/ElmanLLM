@@ -5,6 +5,7 @@ include(CMakePackageConfigHelpers)
 get_filename_component(ELMAN_BUILD_VARIANT "${CMAKE_BINARY_DIR}" NAME)
 
 option(ELMAN_ENABLE_CUDA "Build the native CUDA backend" OFF)
+option(ELMAN_ENABLE_CUBLAS "Use cuBLAS and cuBLASLt for CUDA matrix multiplication" OFF)
 option(ELMAN_ENABLE_MKL "Accelerate CPU Float32 operations with oneMKL" OFF)
 option(ELMAN_ENABLE_METAL "Build the Apple Metal backend using MPSGraph" ${APPLE})
 foreach(legacy_option ELMAN_BUILD_TESTS ELMAN_CUBLAS_ROOT ELMAN_CUDNN_ROOT ELMAN_MKL_ROOT
@@ -58,14 +59,20 @@ list(FILTER ELMAN_SOURCES EXCLUDE REGEX "/Src/Tools/")
 if(ELMAN_ENABLE_CUDA)
     file(GLOB_RECURSE CUDA_KERNALS CONFIGURE_DEPENDS "Src/Kernals/CUDA/*.cu")
     list(APPEND ELMAN_SOURCES
-        Src/Backends/Cuda.cu
+        Src/Backends/cuda.cu
         Src/Backends/CudaExecution.cu
         Src/Backends/CudaGraph.cu
-        Src/Backends/CudaGemm.cu
+        Src/Backends/CudaExperts.cu
         ${CUDA_KERNALS})
+    if(ELMAN_ENABLE_CUBLAS)
+        list(APPEND ELMAN_SOURCES Src/Backends/CudaGemm_cuBLAS.cu)
+    else()
+        list(APPEND ELMAN_SOURCES Src/Backends/CudaGemm.cu)
+    endif()
     if(MSVC)
         # CCCL requires the conforming MSVC preprocessor in CUDA 13.
         set_source_files_properties(Src/Kernals/CUDA/argsort_cuda.cu Src/Kernals/CUDA/cumsum_cuda.cu
+            Src/Kernals/CUDA/index_select_grad_cuda.cu
             PROPERTIES COMPILE_OPTIONS "-Xcompiler=/Zc:preprocessor")
         set_source_files_properties(Src/Kernals/CUDA/complex_pointwise_cuda.cu
             PROPERTIES COMPILE_OPTIONS "-Xcompiler=/Zc:preprocessor")
@@ -151,7 +158,7 @@ if(ELMAN_ENABLE_CUDA)
     find_path(ELMAN_CUDNN_INCLUDE cudnn.h HINTS ${CUDAToolkit_INCLUDE_DIRS} "$ENV{CUDNN_ROOT}/include" NO_CACHE)
     find_library(ELMAN_CUDNN_LIBRARY NAMES cudnn HINTS "${ELMAN_CUDA_LIBRARY_DIR}"
         "$ENV{CUDNN_ROOT}/lib" "$ENV{CUDNN_ROOT}/lib/x64" NO_CACHE)
-    if(ELMAN_CUDNN_INCLUDE AND ELMAN_CUDNN_LIBRARY)
+    if(ELMAN_ENABLE_CUBLAS AND ELMAN_CUDNN_INCLUDE AND ELMAN_CUDNN_LIBRARY)
         target_sources(elman_core PRIVATE Src/Backends/CudaConvolution.cu)
         set_source_files_properties(Src/Backends/CudaConvolution.cu PROPERTIES INCLUDE_DIRECTORIES "${ELMAN_CUDNN_INCLUDE}")
         set_source_files_properties(Src/Backends/CudaConvolution.cu
@@ -170,8 +177,12 @@ if(ELMAN_ENABLE_CUDA)
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ELMAN_CUDNN_RUNTIME} "${ELMAN_TEST_RUNTIME_DIRECTORY}" VERBATIM)
         endif()
     endif()
-    target_link_libraries(elman_core PRIVATE CUDA::cublas CUDA::cublasLt CUDA::nvrtc CUDA::cuda_driver)
-    if(WIN32)
+    target_link_libraries(elman_core PRIVATE CUDA::nvrtc CUDA::cuda_driver)
+    if(ELMAN_ENABLE_CUBLAS)
+        target_link_libraries(elman_core PRIVATE CUDA::cublas CUDA::cublasLt)
+        set_source_files_properties(Src/Training/trainer.cpp PROPERTIES COMPILE_DEFINITIONS ELMAN_HAS_CUBLAS)
+    endif()
+    if(WIN32 AND ELMAN_ENABLE_CUBLAS)
         # Resolve cuBLAS from the installed CUDA Toolkit through PATH at run time.
         file(GLOB ELMAN_CUBLAS_RUNTIME "${CUDAToolkit_BIN_DIR}/cublas64_*.dll"
             "${CUDAToolkit_BIN_DIR}/x64/cublas64_*.dll")

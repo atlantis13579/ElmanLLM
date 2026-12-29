@@ -165,7 +165,11 @@ Tensor sgn(const Tensor& x) { return is_complex(x.dtype()) ? complex_unary("sgn"
 Tensor tanh(const Tensor& x) {
     if (is_complex(x.dtype())) return complex_unary("tanh", x);
     require(is_arithmetic_float(x.dtype()), "Tanh requires real floating or complex input");
-    return cast(real(complex_unary("tanh", cast(x, complex_for_real(x.dtype())))), x.dtype());
+    const Tensor y = dispatch_tensor("tanh", x.shape(), {x}, {}, x.dtype());
+    return graph::tracked(y, {x}, [x, saved = y.detach()](const Tensor& gradient) {
+        const Tensor one = Tensor::ones({}, x.backend(), false, x.dtype());
+        autograd::accumulate(x, mul(gradient, sub(one, mul(saved, saved))));
+    });
 }
 Tensor complex_matrix(const Tensor& a, const Tensor& b) {
     require(a.dtype() == b.dtype() && is_complex(a.dtype()), "Complex matrix products require matching dtypes");

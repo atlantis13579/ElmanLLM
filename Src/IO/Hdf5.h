@@ -2,7 +2,7 @@
 
 #include <map>
 
-#include "Core/Tensor.h"
+#include "Core/tensor.h"
 #include "IO/BinaryInput.h"
 
 namespace elman::io {

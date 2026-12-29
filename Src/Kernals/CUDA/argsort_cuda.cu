@@ -62,10 +62,13 @@ __global__ void sort_contiguous_rows(uint32_t* out, const uint32_t* a, int lengt
     indices[j] = col;
   }
   Sort(scratch).SortBlockedToStriped(keys, indices);
+  const int width = p.output_shape(p.attribute(kernal_attr::sorting::kAxis));
   #pragma unroll
   for (int j = 0; j < Items; ++j) {
     const int col = int(threadIdx.x) + threads * j;
-    if (col < length) out[base + col] = indices[j];
+    if (col < width) {
+      out[int(blockIdx.x) * width + col] = indices[j];
+    }
   }
 }
 __global__ void store_sort_indices(uint32_t* out, const int32_t* indices, int count, int length, int inner) {
@@ -105,8 +108,8 @@ void launch_argsort_cuda(uint32_t* out, const uint32_t* a, const uint32_t*,
   int axis = p.attribute(kernal_attr::sorting::kAxis);
   int length = p.input_shape(KernelInput::A, axis), inner = p.input_stride(KernelInput::A, axis);
   const DType dtype = DType(p.input_dtype(KernelInput::A));
-  if (inner == 1 && length > 0 && length <= 1024 && is_compute_float(dtype)) {
-    const int rows = count / length;
+  if (inner == 1 && length > 0 && length <= kernal_attr::sorting::kBlockWidth && is_compute_float(dtype)) {
+    const int rows = count / p.output_shape(axis);
     if (length <= 128) sort_contiguous_rows<1><<<rows, 128, 0, current_cuda_stream()>>>(out, a, length, p);
     else if (length <= 512) sort_contiguous_rows<4><<<rows, 128, 0, current_cuda_stream()>>>(out, a, length, p);
     else sort_contiguous_rows<8><<<rows, 128, 0, current_cuda_stream()>>>(out, a, length, p);

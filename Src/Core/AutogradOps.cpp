@@ -8,6 +8,7 @@
 
 #include "Core/Autograd.h"
 #include "Core/Device.h"
+#include "Core/AxisCopy.h"
 #include "Fusion/Fusion.h"
 #include "Core/LocalFunction.h"
 #include "Core/Autocast.h"
@@ -19,6 +20,7 @@
 #include "Kernals/attributes.h"
 #include "Kernals/integer_matrix.h"
 #include "Kernals/low_precision_attention.h"
+#include "Kernals/sdpa.h"
 
 namespace elman {
 namespace {
@@ -132,7 +134,7 @@ Tensor where(const Tensor& condition, const Tensor& a, const Tensor& b) {
   Shape shape = broadcast(condition.shape(), broadcast(a.shape(), b.shape()));
   const DType computation = dtype == DType::Complex32 ? DType::Complex64 : dtype;
   return tracked(dispatch_tensor("where", shape, {condition, cast(a, computation), cast(b, computation)}, {}, dtype),
-                 {a, b}, [condition, a, b](const Tensor& g) {
+                 {condition, a, b}, [condition, a, b](const Tensor& g) {
                    const Tensor gradient = is_low_precision_float(g.dtype()) ? cast(g, DType::Float32) : g;
                    Tensor zero = scalar(0, gradient.backend());
                    if (a.requires_grad()) accumulate(a, unbroadcast(where(condition, gradient, zero), a.shape()));
@@ -368,21 +370,14 @@ static Tensor unary(const std::string& op, const Tensor& x,
       Tensor sigmoid = div(scalar(1, x.backend()), add(exp(mul(x, -1)), 1));
       d = mul(sigmoid, add(mul(x, sub(scalar(1, x.backend()), sigmoid)), 1));
     } else if (op == "gelu") {
-      if (x.dtype() == DType::Float64) {
-        LocalFunction constant{[&](double value) { return Tensor::from_double_data({}, {value}, x.backend()); }};
-        Tensor u = mul(add(x, mul(pow(x, 3), constant(.044715))), constant(.79788456080286535588));
-        Tensor t = sub(div(constant(2), add(exp(mul(u, -2)), 1)), 1);
-        d = add(mul(add(t, 1), .5f), mul(mul(mul(x, sub(constant(1), mul(t, t))),
-                add(mul(mul(x, x), constant(.134145)), 1)), constant(.39894228040143267794)));
-        accumulate(original, mul(g, d));
-        return;
-      }
-      Tensor u = mul(add(x, mul(pow(x, 3), 0.044715f)), 0.7978845608028654f);
-      Tensor t = sub(div(scalar(2, x.backend()), add(exp(mul(u, -2)), 1)), 1);
-      d = add(mul(add(t, 1), 0.5f),
-              mul(mul(mul(x, sub(scalar(1, x.backend()), mul(t, t))),
-                      add(mul(mul(x, x), 0.134145f), 1)),
-                  0.3989422804014327f));
+      const Tensor one = Tensor::ones({}, x.backend(), false, x.dtype());
+      const Tensor cube = mul(mul(mul(x, .044715), x), x);
+      const Tensor t = tanh(mul(add(x, cube), .79788456080286535588));
+      // Apply sech^2 before multiplying by x twice. The slope of a
+      // saturated tanh is zero even when x*x would overflow.
+      const Tensor slope = mul(x, sub(one, mul(t, t)));
+      const Tensor correction = add(slope, mul(mul(mul(slope, .134145), x), x));
+      d = add(mul(add(t, one), .5), mul(correction, .39894228040143267794));
     }
     accumulate(original, mul(g, d));
   });
@@ -632,7 +627,7 @@ Tensor gather(const Tensor& x, int dim, const Tensor& ids) {
   }
   validate_indices(ids, x.shape()[dim]);
   return tracked(
-      dispatch_tensor("gather", ids.shape(), {x, ids}, {dim}, x.dtype()), {x},
+      dispatch_tensor("gather", ids.shape(), {x, ids}, {dim}, x.dtype()), {x, ids},
       [x, ids, dim](const Tensor& g) {
         if (is_complex(x.dtype())) {
           LocalFunction component{[&](const Tensor& value) {
@@ -641,9 +636,8 @@ Tensor gather(const Tensor& x, int dim, const Tensor& ids) {
           accumulate(x, complex(component(real(g)), component(imag(g))));
           return;
         }
-        accumulate(x,
-                   dispatch_tensor("gather_grad", x.shape(), {g, ids}, {dim},
-                                   (x.dtype() == DType::Float64 || is_low_precision_float(x.dtype())) ? x.dtype() : DType::Float32));
+        const DType work = x.dtype() == DType::Float64 ? DType::Float64 : DType::Float32;
+        accumulate(x, dispatch_tensor("gather_grad", x.shape(), {cast(g, work), ids}, {dim}, work));
       });
 }
 Tensor index_select(const Tensor& x, int dim, const Tensor& ids) {
@@ -660,7 +654,7 @@ Tensor index_select(const Tensor& x, int dim, const Tensor& ids) {
   Shape s = x.shape();
   s[dim] = int(ids.numel());
   return tracked(dispatch_tensor("index_select", s, {x, ids}, {dim}, x.dtype()),
-                 {x}, [x, ids, dim](const Tensor& g) {
+                 {x, ids}, [x, ids, dim](const Tensor& g) {
                    if (is_complex(x.dtype())) {
                      LocalFunction component{[&](const Tensor& value) {
                        return dispatch_tensor("index_select_grad", x.shape(), {value, ids}, {dim}, value.dtype());
@@ -668,8 +662,8 @@ Tensor index_select(const Tensor& x, int dim, const Tensor& ids) {
                      accumulate(x, complex(component(real(g)), component(imag(g))));
                      return;
                    }
-                   accumulate(x, dispatch_tensor("index_select_grad", x.shape(),
-                                                 {g, ids}, {dim}, (x.dtype() == DType::Float64 || is_low_precision_float(x.dtype())) ? x.dtype() : DType::Float32));
+                   const DType work = x.dtype() == DType::Float64 ? DType::Float64 : DType::Float32;
+                   accumulate(x, dispatch_tensor("index_select_grad", x.shape(), {cast(g, work), ids}, {dim}, work));
                  });
 }
 Tensor index_copy(const Tensor& x, int dim, const Tensor& ids, const Tensor& source) {
@@ -733,7 +727,7 @@ Tensor scatter(const Tensor& x, int dim, const Tensor& ids,
   validate_indices(ids, x.shape()[dim]);
   return tracked(
       dispatch_tensor("scatter", x.shape(), {x, ids, source}, {dim}, x.dtype()),
-      {x, source}, [x, ids, source, dim](const Tensor& g) {
+      {x, ids, source}, [x, ids, source, dim](const Tensor& g) {
         if (x.requires_grad()) {
           accumulate(
               x, dispatch_tensor(
@@ -747,29 +741,87 @@ Tensor scatter(const Tensor& x, int dim, const Tensor& ids,
         }
       });
 }
+void detail::write_axis(const Tensor& destination, const Tensor& source, int axis, int offset) {
+  const Shape& shape = destination.shape();
+  require(!destination.requires_grad() && destination.dtype() == source.dtype() &&
+          destination.backend() == source.backend() && destination.device() == source.device() &&
+          shape.size() == source.shape().size() && axis >= 0 && size_t(axis) < shape.size(),
+          "Invalid segment copy operands");
+  for (size_t d = 0; d < shape.size(); ++d) {
+    if (int(d) == axis) {
+      require(offset >= 0 && offset <= shape[d] - source.shape()[d], "Segment exceeds destination");
+    } else {
+      require(shape[d] == source.shape()[d], "Segment shapes differ");
+    }
+  }
+  if (!source.numel()) {
+    return;
+  }
+  graph::RecordingGuard no_grad;
+  if (destination.backend() != Backend::Metal && is_compute_float(source.dtype())) {
+    dispatch_tensor_into("axis_write", destination, {source}, {axis, offset});
+  } else {
+    const int inner = int(shape_element_count(Shape(shape.begin() + axis + 1, shape.end())));
+    const int width = inner * source.shape()[axis];
+    const int pitch = inner * shape[axis];
+    const Tensor detached = source.detach();
+    for (size_t row = 0; row < source.numel() / width; ++row) {
+      const Tensor from = contiguous_view(detached, {width}, row * width);
+      const Tensor to = contiguous_view(destination, {width}, row * pitch + size_t(offset) * inner);
+      dispatch_tensor_into("copy", to, {from});
+    }
+  }
+  ++destination.node()->value->version;
+}
+
 Tensor concat(const std::vector<Tensor>& xs, int dim) {
   require(!xs.empty(), "concat requires inputs");
-  Tensor result = xs[0];
-  dim = axis(dim, result.shape().size());
-  for (size_t k = 1; k < xs.size(); ++k) {
-    Tensor a = result, b = xs[k];
-    require(a.shape().size() == b.shape().size(), "concat rank mismatch");
-    require(a.dtype() == b.dtype(), "concat dtype mismatch");
-    Shape s = a.shape();
-    for (int d = 0; d < int(s.size()); ++d) {
-      if (d != dim) {
-        require(s[d] == b.shape()[d], "concat dimension mismatch");
+  const Tensor& first = xs.front();
+  Shape shape = first.shape();
+  dim = axis(dim, shape.size());
+  if (xs.size() == 1) {
+    return first;
+  }
+  shape[dim] = 0;
+  for (const Tensor& x : xs) {
+    require(x.shape().size() == shape.size() && x.dtype() == first.dtype() &&
+            x.backend() == first.backend() && x.device() == first.device(), "concat operand mismatch");
+    for (size_t d = 0; d < shape.size(); ++d) {
+      if (int(d) != dim) {
+        require(shape[d] == x.shape()[d], "concat dimension mismatch");
       }
     }
-    int boundary = s[dim];
-    s[dim] += b.shape()[dim];
-    result = tracked(dispatch_tensor("concat", s, {a, b}, {dim}, a.dtype()),
-                     {a, b}, [a, b, dim, boundary](const Tensor& g) {
-                       accumulate(a, slice(g, dim, 0, boundary));
-                       accumulate(b, slice(g, dim, boundary, g.shape()[dim]));
-                     });
+    require(x.shape()[dim] <= std::numeric_limits<int>::max() - shape[dim], "concat axis overflow");
+    shape[dim] += x.shape()[dim];
   }
-  return result;
+  if (xs.size() > 2 && dtype_storage_bytes(first.dtype(), 2) != 2 * dtype_storage_bytes(first.dtype(), 1)) {
+    // An odd boundary inside a packed byte cannot be a standalone view.
+    const std::vector<Tensor>::const_iterator mid = xs.begin() + xs.size() / 2;
+    return concat({concat(std::vector<Tensor>(xs.begin(), mid), dim),
+                   concat(std::vector<Tensor>(mid, xs.end()), dim)}, dim);
+  }
+  DeviceScope owner(first.backend(), first.device());
+  Tensor output;
+  if (xs.size() == 2) {
+    output = dispatch_tensor("concat", shape, xs, {dim}, first.dtype());
+  } else {
+    output = Tensor::zeros(shape, first.backend(), false, first.dtype());
+    int offset = 0;
+    for (const Tensor& x : xs) {
+      detail::write_axis(output, x, dim, offset);
+      offset += x.shape()[dim];
+    }
+  }
+  return tracked(output, xs, [xs, dim](const Tensor& gradient) {
+    int offset = 0;
+    for (const Tensor& x : xs) {
+      const int end = offset + x.shape()[dim];
+      if (x.requires_grad()) {
+        accumulate(x, slice(gradient, dim, offset, end));
+      }
+      offset = end;
+    }
+  });
 }
 std::vector<Tensor> split(const Tensor& x, int size, int dim) {
   dim = axis(dim, x.shape().size());
@@ -919,6 +971,12 @@ static Tensor reduce(const std::string& op, const Tensor& x, int dim,
              : op == "prod"                  ? 4
                                              : 0;
   return tracked(out, {x}, [x, saved, d, keepdim, kind](const Tensor& g) {
+    if (kind == 4 && is_low_precision_float(x.dtype())) {
+      accumulate(x, dispatch_tensor("reduce_grad", x.shape(),
+                                    {cast(x, DType::Float32), cast(saved, DType::Float32), cast(g, DType::Float32)},
+                                    {d, int(keepdim), kind}, DType::Float32));
+      return;
+    }
     accumulate(x, dispatch_tensor("reduce_grad", x.shape(), {x, saved, g},
                                   {d, int(keepdim), kind}, x.dtype() == DType::Float64 ? DType::Float64 : DType::Float32));
   });
@@ -1342,7 +1400,7 @@ Tensor softmax(const Tensor& x, int dim) {
   return tracked(y, {x}, [x, saved, dim](const Tensor& g) {
     const Tensor values = is_narrow_float(saved.dtype()) ? cast(saved, DType::Float32) : saved;
     const Tensor upstream = is_narrow_float(g.dtype()) || is_low_precision_float(g.dtype()) ? cast(g, DType::Float32) : g;
-    accumulate(x, mul(values, sub(upstream, sum(mul(upstream, values), dim, true))));
+    accumulate(x, autograd::softmax_gradient(values, upstream, dim));
   });
 }
 Tensor attention_softmax(const Tensor& scores, const Tensor& mask, double divisor, int dim) {
@@ -1380,7 +1438,7 @@ Tensor attention_softmax(const Tensor& scores, const Tensor& mask, double diviso
     const DType dtype = scores.dtype() == DType::Float64 ? DType::Float64 : DType::Float32;
     Tensor probability = softmax(cast(add(div(scores, divisor), mask), dtype), dim);
     Tensor upstream = cast(g, dtype);
-    Tensor gradient = cast(mul(probability, sub(upstream, sum(mul(upstream, probability), dim, true))), scores.dtype());
+    Tensor gradient = cast(autograd::softmax_gradient(probability, upstream, dim), scores.dtype());
     if (scores.requires_grad()) accumulate(scores, div(gradient, divisor));
     if (mask.requires_grad()) accumulate(mask, unbroadcast(gradient, mask.shape()));
   });
@@ -1417,44 +1475,97 @@ Tensor tiled_attention(const Tensor& query, const Tensor& key, const Tensor& val
     attributes[7] = 1;
   } else divisor = float(divisor);
   Tensor result = dispatch_tensor("tiled_attention", {q[0], q[1], q[2], v[3]}, {query, key, value, mask}, attributes, query.dtype());
-  return tracked(result, {query, key, value, mask}, [query, key, value, mask, divisor, causal, causal_offset](const Tensor& g) {
+  return tracked(result, {query, key, value, mask}, [query, key, value, mask, divisor, causal, causal_offset, query_tile](const Tensor& g) {
     const Shape& q = query.shape();
     const Shape& k = key.shape();
-    int groups = q[1] / k[1];
-    LocalFunction expand_heads{[&](const Tensor& x) {
+    // Consecutive query heads share one K/V head. Folding them into
+    // the row dimension lets both transposed products reduce them directly.
+    const int groups = q[1] / k[1];
+    LocalFunction fold{[&](const Tensor& x) {
       const Shape& s = x.shape();
-      return reshape(expand(reshape(x, {s[0], s[1], 1, s[2], s[3]}), {s[0], s[1], groups, s[2], s[3]}),
-                     {s[0], q[1], s[2], s[3]});
+      return groups == 1 ? x : reshape(x, {s[0], k[1], groups * s[2], s[3]});
     }};
-    LocalFunction reduce_heads{[&](const Tensor& gradient, const Shape& s) {
-      return reshape(sum(reshape(gradient, {s[0], s[1], groups, s[2], s[3]}), 2), s);
-    }};
-    Tensor keys = expand_heads(key);
-    Tensor upper, effective_mask = mask;
-    if (causal && q[2] && k[2] && causal_offset < k[2] - 1) {
-      upper = causal_offset < 1 - q[2] ? Tensor::ones({}, query.backend(), false, DType::Bool) :
-          triu(Tensor::ones({q[2], k[2]}, query.backend(), false, DType::Bool), causal_offset + 1);
-      float minimum = query.dtype() == DType::Float16 ? -65504.0f :
-                      query.dtype() == DType::BFloat16 ? -3.3895313892515355e38f : -3.402823466e38f;
-      Tensor excluded = query.dtype() == DType::Float64 ?
-          Tensor::from_double_data({}, {-std::numeric_limits<double>::max()}, query.backend()) :
-          Tensor::from_data({}, {minimum}, query.backend(), false, query.dtype());
-      effective_mask = where(upper, excluded, mask);
-    }
     const DType dtype = query.dtype() == DType::Float64 ? DType::Float64 : DType::Float32;
-    Tensor probability = softmax(cast(add(div(matmul_transposed(query, keys), divisor), effective_mask), dtype), -1);
-    Tensor rounded = cast(probability, query.dtype());
-    if (value.requires_grad()) accumulate(value, reduce_heads(matmul(transpose(rounded, 2, 3), g), value.shape()));
-    if (query.requires_grad() || key.requires_grad() || mask.requires_grad()) {
-      Tensor upstream = cast(matmul_transposed(g, expand_heads(value)), dtype);
-      Tensor masked_gradient = cast(mul(probability, sub(upstream, sum(mul(upstream, probability), -1, true))), query.dtype());
-      if (mask.requires_grad()) {
-        Tensor mask_gradient = upper.defined() ? where(upper, Tensor::zeros({}, query.backend(), false, query.dtype()), masked_gradient) : masked_gradient;
-        accumulate(mask, unbroadcast(mask_gradient, mask.shape()));
+    const Tensor wide_keys = query.requires_grad() ? cast(key, dtype) : Tensor{};
+    const Tensor wide_values = query.requires_grad() || key.requires_grad() || mask.requires_grad() ?
+        cast(value, dtype) : Tensor{};
+    const bool rows_in_mask = mask.shape().size() >= 2 && mask.shape()[mask.shape().size() - 2] != 1;
+    Tensor dq, dk, dv, dm;
+    if (query.requires_grad()) {
+      dq = Tensor::zeros(q, query.backend(), false, query.dtype());
+    }
+    if (mask.requires_grad() && rows_in_mask) {
+      dm = Tensor::zeros(mask.shape(), mask.backend(), false, mask.dtype());
+    }
+    LocalFunction combine{[](Tensor& sum, const Tensor& contribution) {
+      sum = sum.defined() ? add(sum, contribution) : contribution;
+    }};
+    const int budget = std::max(1, int(1048576 / std::max<int64_t>(1, int64_t(q[0]) * q[1] * k[2])));
+    const int tile = std::min(query_tile, budget);
+    for (int start = 0; start < q[2]; ) {
+      const int end = start + std::min(tile, q[2] - start);
+      const bool whole = start == 0 && end == q[2];
+      const Tensor part = whole ? query : slice(query, 2, start, end);
+      const Tensor rows = fold(part);
+      const Tensor dy = fold(cast(whole ? g : slice(g, 2, start, end), dtype));
+      const Tensor local = !whole && rows_in_mask ? slice(mask, -2, start, end) : mask;
+      const int64_t offset = int64_t(causal_offset) + start;
+      Tensor upper, effective_mask = local;
+      if (causal && k[2] && offset < k[2] - 1) {
+        upper = offset < 1 - (end - start) ? Tensor::ones({}, query.backend(), false, DType::Bool) :
+            triu(Tensor::ones({end - start, k[2]}, query.backend(), false, DType::Bool), int(offset + 1));
+        const float minimum = query.dtype() == DType::Float16 ? -65504.0f :
+                query.dtype() == DType::BFloat16 ? -3.3895313892515355e38f : -3.402823466e38f;
+        const Tensor excluded = query.dtype() == DType::Float64 ?
+            Tensor::from_double_data({}, {-std::numeric_limits<double>::max()}, query.backend()) :
+            Tensor::from_data({}, {minimum}, query.backend(), false, query.dtype());
+        effective_mask = where(upper, excluded, local);
       }
-      Tensor scaled_gradient = div(masked_gradient, divisor);
-      if (query.requires_grad()) accumulate(query, matmul(scaled_gradient, keys));
-      if (key.requires_grad()) accumulate(key, reduce_heads(matmul(transpose(scaled_gradient, 2, 3), query), key.shape()));
+      const Shape scores{q[0], q[1], end - start, k[2]};
+      const Tensor logits = reshape(matmul_transposed(rows, key), scores);
+      const Tensor probability = softmax(cast(add(div(logits, divisor), effective_mask), dtype), -1);
+      if (value.requires_grad()) {
+        // Match the rounded forward probabilities, but keep all partial
+        // products wide until both query tiles and shared heads are reduced.
+        const Tensor weights = cast(cast(probability, query.dtype()), dtype);
+        combine(dv, matrix_backward_left_transposed(fold(weights), dy, false));
+      }
+      if (query.requires_grad() || key.requires_grad() || mask.requires_grad()) {
+        const Tensor upstream = reshape(matmul_transposed(dy, wide_values), scores);
+        const Tensor dscore = autograd::softmax_gradient(probability, upstream, -1);
+        if (mask.requires_grad()) {
+          const Tensor masked = upper.defined() ? where(upper, Tensor::zeros({}, query.backend(), false, dtype), dscore) : dscore;
+          const Tensor contribution = unbroadcast(masked, local.shape());
+          if (rows_in_mask) {
+            detail::write_axis(dm, cast(contribution, mask.dtype()), int(mask.shape().size()) - 2, start);
+          } else {
+            combine(dm, contribution);
+          }
+        }
+        if (query.requires_grad() || key.requires_grad()) {
+          const Tensor scaled = fold(div(dscore, divisor));
+          if (query.requires_grad()) {
+            const Tensor grad = reshape(matmul(scaled, wide_keys), part.shape());
+            detail::write_axis(dq, cast(grad, query.dtype()), 2, start);
+          }
+          if (key.requires_grad()) {
+            combine(dk, matrix_backward_left_transposed(scaled, cast(rows, dtype), false));
+          }
+        }
+      }
+      start = end;
+    }
+    if (query.requires_grad()) {
+      accumulate(query, dq);
+    }
+    if (key.requires_grad()) {
+      accumulate(key, dk.defined() ? dk : Tensor::zeros(k, key.backend(), false, key.dtype()));
+    }
+    if (value.requires_grad()) {
+      accumulate(value, dv.defined() ? dv : Tensor::zeros(value.shape(), value.backend(), false, value.dtype()));
+    }
+    if (mask.requires_grad()) {
+      accumulate(mask, dm.defined() ? dm : Tensor::zeros(mask.shape(), mask.backend(), false, mask.dtype()));
     }
   });
 }
@@ -1943,7 +2054,7 @@ Tensor cross_entropy(const Tensor& logits, const Tensor& targets) {
   if (logits.numel() == 0 && !is_low_precision_float(logits.dtype())) return mean_all(logits);
   Tensor x = reshape(logits, {-1, classes}), y = reshape(targets, {-1});
   Tensor loss = dispatch_tensor("cross_entropy", {}, {x, y}, {}, x.dtype());
-  return tracked(loss, {x}, [x, y](const Tensor& g) {
+  return tracked(loss, {x, y}, [x, y](const Tensor& g) {
     accumulate(x, dispatch_tensor("cross_entropy_grad", x.shape(), {x, y, g}, {}, x.dtype()));
   });
 }

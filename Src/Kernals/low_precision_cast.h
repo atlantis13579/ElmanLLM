@@ -1,5 +1,5 @@
 #pragma once
-#include "Core/Backend.h"
+#include "Core/backend.h"
 
 namespace elman {
 inline bool low_precision_cast_operation(const std::string& name, const KernelParams& p) {

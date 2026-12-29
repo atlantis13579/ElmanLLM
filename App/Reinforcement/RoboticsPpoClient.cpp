@@ -1,7 +1,7 @@
 #include "RoboticsPpoClient.h"
 
-#include "Core/Backend.h"
-#include "Models/Model.h"
+#include "Core/backend.h"
+#include "Models/model.h"
 #include "Optimizer/Optimizer.h"
 #include "Reinforcement/PpoRunner.h"
 

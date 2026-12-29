@@ -4,7 +4,9 @@
 #include <limits>
 #include <stdexcept>
 
+#include "Core/Autograd.h"
 #include "Core/TensorDispatch.h"
+#include "Kernals/recurrent_ops.h"
 #include "Kernals/gelu_params.h"
 
 namespace elman {
@@ -14,16 +16,22 @@ Tensor exact_gelu(const Tensor& value) {
   const Tensor input = cast(value, DType::Float32);
   std::vector<int> attributes(kernal_attr::gelu::kExact + 1, 0);
   attributes[kernal_attr::gelu::kExact] = 1;
-  return cast(dispatch_tensor("gelu", input.shape(), {input}, attributes, input.dtype()), value.dtype());
+  Tensor output = dispatch_tensor("gelu", input.shape(), {input}, attributes, input.dtype());
+  output = graph::tracked(output, {input}, [input](const Tensor& upstream) {
+    std::vector<int> attrs(kernal_attr::gelu::kDerivative + 1, 0);
+    attrs[kernal_attr::gelu::kExact] = 1;
+    attrs[kernal_attr::gelu::kDerivative] = 1;
+    const Tensor derivative = dispatch_tensor("gelu", input.shape(), {input}, attrs, input.dtype());
+    autograd::accumulate(input, mul(upstream, derivative));
+  });
+  return cast(output, value.dtype());
 }
 
 Tensor quick_gelu(const Tensor& value) {
   if (!is_compute_float(value.dtype())) throw std::invalid_argument("Quick GELU requires a compute floating dtype");
   Tensor scaled = mul(cast(value, DType::Float32), 1.702);
   if (is_narrow_float(value.dtype())) scaled = cast(cast(scaled, value.dtype()), DType::Float32);
-  Tensor one = Tensor::ones({}, value.backend());
-  Tensor sigmoid = div(one, add(exp(mul(scaled, -1.0)), 1.0));
-  return mul(value, cast(sigmoid, value.dtype()));
+  return mul(value, cast(sigmoid(scaled), value.dtype()));
 }
 
 Tensor scaled_dot_product_attention(const Tensor& query, const Tensor& key, const Tensor& value, bool causal) {

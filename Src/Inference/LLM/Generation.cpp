@@ -58,7 +58,11 @@ void merge_memory(MemoryReport& memory, const MemoryReport& report) {
     memory.host_measured_peak_bytes = std::max(memory.host_measured_peak_bytes, report.host_measured_peak_bytes);
 }
 int validate_request(const DecoderConfig& config, const std::vector<int32_t>& input, const GenerationOptions& options) {
-    if (options.do_sample) validate_sampling(options.sampling);
+    require(std::isfinite(options.sampling.repetition_penalty) && options.sampling.repetition_penalty > 0,
+            "repetition_penalty must be finite and positive");
+    if (options.do_sample) {
+        validate_sampling(options.sampling);
+    }
     require(options.max_new_tokens >= 0, "max_new_tokens must be nonnegative");
     require(options.prefill_chunk_size >= 0, "prefill_chunk_size must be nonnegative");
     require(options.max_context > 0 && options.max_context <= config.max_positions,
@@ -170,6 +174,12 @@ struct GenerationSession::Impl {
         Tensor last = contiguous_view(output.logits, {1, vocabulary}, output.logits.numel() - vocabulary);
         if (options.do_sample) return sample_tokens(last,
             Tensor::from_int_data({1, int(history.size())}, history, model.backend()), options.sampling, rng).front();
+        if (options.sampling.repetition_penalty != 1) {
+            SamplingOptions penalty;
+            penalty.repetition_penalty = options.sampling.repetition_penalty;
+            const Tensor previous = Tensor::from_int_data({1, int(history.size())}, history, model.backend());
+            return greedy_token(sampling_scores(last, previous, penalty));
+        }
         return greedy_token(last);
     }
     int pending_input_tokens() const {
@@ -208,6 +218,9 @@ struct GenerationSession::Impl {
         int consumed = 1;
         try {
             const DecoderLogits logits = options.full_logits ? Qwen2Logits::All : Qwen2Logits::Last;
+            if (!cache && !options.cuda_graph && output.cache.length) {
+                output.cache.append_limit = int(input.size()) + count;
+            }
             if (prefill) {
                 int offset = result.prefill_tokens, total = int(input.size());
                 consumed = std::min(budget, total - offset);
@@ -297,7 +310,7 @@ int GenerationSession::step(int token_budget) {
         int chunk = s.state == GenerationState::Decode ? 1 :
             std::min(token_budget, s.options.prefill_chunk_size ? s.options.prefill_chunk_size : token_budget);
         DecoderMemoryPlan plan = plan_decoder_generation(s.model.config(), s.model.backend(), s.model.dtype(), s.input.size(), size_t(s.count),
-            s.options.do_sample, s.model.tiled_attention_enabled(), s.model.packed_projections(), s.options.paged_cache,
+            s.options.do_sample || s.options.sampling.repetition_penalty != 1, s.model.tiled_attention_enabled(), s.model.packed_projections(), s.options.paged_cache,
             chunk, s.options.full_logits, s.model.quantization_workspace_bytes());
         if (s.paged_graph && s.state == GenerationState::Decode &&
             !s.paged_graph->matches(1, Qwen2PagedGraph::context_bucket(s.cache->length() + 1, s.options.max_context)))
@@ -391,7 +404,7 @@ GenerationBatchResult step_generation_batch(const std::vector<GenerationSession*
         previous=std::max(previous,length);
         bool ready=s->state==GenerationState::Decode || s->result.prefill_tokens+query==int(s->input.size());
         if (ready) {
-            sampled |= s->options.do_sample;
+            sampled |= s->options.do_sample || s->options.sampling.repetition_penalty != 1;
             if (s->options.full_logits) selection=Qwen2Logits::All;
             else if (selection==Qwen2Logits::None) selection=Qwen2Logits::Last;
         }
@@ -529,7 +542,7 @@ GenerationResult generate(const DecoderModel& model, const std::vector<int32_t>&
     GenerationResult result;
     if (count == 0) return result;
     DecoderMemoryPlan plan = plan_decoder_generation(model.config(), model.backend(), model.dtype(), input.size(), size_t(count),
-                                     options.do_sample, model.tiled_attention_enabled(), model.packed_projections(), options.paged_cache,
+                                     options.do_sample || options.sampling.repetition_penalty != 1, model.tiled_attention_enabled(), model.packed_projections(), options.paged_cache,
                                      options.prefill_chunk_size, options.full_logits, model.quantization_workspace_bytes());
     detail::add_graph_memory(plan, model.config(), model.dtype(), options, model.quantization_workspace_bytes());
     plan.host_additional_bytes = checked_memory_add(plan.host_additional_bytes,

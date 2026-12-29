@@ -1,6 +1,6 @@
 #include "Text/WhisperTokenizer.h"
 
-#include "IO/Json.h"
+#include "IO/json.h"
 #include "Text/Unicode.h"
 #include <limits>
 #include <stdexcept>

@@ -1,5 +1,5 @@
 #include "IO/InferenceWeights.h"
-#include "IO/Json.h"
+#include "IO/json.h"
 #include "Core/Memory.h"
 #include "Core/TensorDispatch.h"
 #include "Kernals/affine_quantization.h"

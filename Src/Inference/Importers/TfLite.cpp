@@ -9,7 +9,7 @@
 #include "Core/Device.h"
 #include "Core/TensorDispatch.h"
 #include "IO/BinaryInput.h"
-#include "IO/Json.h"
+#include "IO/json.h"
 #include "Inference/GraphSession.h"
 
 namespace elman {

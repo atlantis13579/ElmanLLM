@@ -10,7 +10,7 @@
 #include <sstream>
 
 #include "IO/AtomicFile.h"
-#include "IO/Checkpoint.h"
+#include "IO/checkpoint.h"
 #include "Messages.h"
 #ifdef _WIN32
 #ifndef NOMINMAX

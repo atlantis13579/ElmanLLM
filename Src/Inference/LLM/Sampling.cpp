@@ -37,6 +37,17 @@ double SamplingRng::next_double() {
     z ^= z >> 31;
     return double(z >> 11) * (1. / 9007199254740992.);
 }
+template <typename T>
+static int32_t checked_argmax(const std::vector<T>& values) {
+    size_t best = 0;
+    for (size_t i = 0; i < values.size(); ++i) {
+        require(std::isfinite(values[i]), "model produced nonfinite logits");
+        if (values[i] > values[best]) {
+            best = i;
+        }
+    }
+    return static_cast<int32_t>(best);
+}
 int32_t greedy_token(const Tensor& logits) {
     require(logits.defined() && logits.numel() != 0, "empty greedy vocabulary");
 #ifdef ELMAN_HAS_CUDA
@@ -47,13 +58,10 @@ int32_t greedy_token(const Tensor& logits) {
     }
 #endif
     MemoryReservation host_logits(Backend::CPU, checked_memory_mul(logits.numel(), 8));
-    std::vector<float> values = logits.data();
-    auto best = values.begin();
-    for (auto it = values.begin(); it != values.end(); ++it) {
-        require(std::isfinite(*it), "model produced nonfinite logits");
-        if (*it > *best) best = it;
+    if (logits.dtype() == DType::Float64) {
+        return checked_argmax(logits.double_data());
     }
-    return static_cast<int32_t>(best - values.begin());
+    return checked_argmax(logits.data());
 }
 void validate_sampling(const SamplingOptions& options) {
     require(std::isfinite(options.temperature) && options.temperature > 0, "temperature must be finite and positive");

@@ -1,6 +1,6 @@
 #include "Commands/Commands.h"
 #include "Runtime/RunContext.h"
-#include "IO/Checkpoint.h"
+#include "IO/checkpoint.h"
 #include "Core/AllocationPool.h"
 #include "Core/Execution.h"
 #include "Inference/LLM/Sampling.h"

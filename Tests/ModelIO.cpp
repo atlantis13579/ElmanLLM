@@ -8,7 +8,7 @@
 #include <iterator>
 #include <stdexcept>
 
-#include "IO/Checkpoint.h"
+#include "IO/checkpoint.h"
 #include "Inference/ModelEvaluation.h"
 #include "Runtime/RunContext.h"
 

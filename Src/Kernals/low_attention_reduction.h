@@ -1,5 +1,5 @@
 #pragma once
-#include "Core/Backend.h"
+#include "Core/backend.h"
 
 #ifdef __CUDACC__
 #define ELMAN_ATTENTION_HD __host__ __device__

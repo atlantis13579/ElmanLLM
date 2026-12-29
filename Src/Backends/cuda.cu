@@ -1,3 +1,4 @@
+#include "Backends/CudaSubmission.h"
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <climits>
@@ -5,8 +6,9 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include "Backends/HostWords.h"
-#include "Core/Backend.h"
+#include "Core/backend.h"
 #include "Core/Memory.h"
 #include "Core/Device.h"
 #include "Core/CommandGraph.h"
@@ -463,10 +465,14 @@ void submit_fusion_cuda(const std::vector<BufferPtr>& inputs, const std::vector<
     CudaBuffer* value = &checked_cuda(buffer);
     if (std::find(writers.begin(), writers.end(), value) == writers.end()) writers.push_back(value);
   }
-  for (const auto& buffer : inputs) {
+  std::unordered_set<CudaBuffer*> unique;
+  for (const BufferPtr& buffer : inputs) {
     CudaBuffer* value = &checked_cuda(buffer);
-    if (std::find(writers.begin(), writers.end(), value) == writers.end() &&
-        std::find(readers.begin(), readers.end(), value) == readers.end()) readers.push_back(value);
+    const bool fresh = inputs.size() > 32 ? unique.insert(value).second :
+                       std::find(readers.begin(), readers.end(), value) == readers.end();
+    if (fresh && std::find(writers.begin(), writers.end(), value) == writers.end()) {
+      readers.push_back(value);
+    }
   }
   for (auto* value : writers) prepare_cuda_write(value->access);
   for (auto* value : readers) prepare_cuda_read(value->access);

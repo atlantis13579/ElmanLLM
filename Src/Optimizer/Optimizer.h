@@ -2,7 +2,7 @@
 
 #include <string>
 
-#include "IO/Checkpoint.h"
+#include "IO/checkpoint.h"
 
 namespace elman {
 

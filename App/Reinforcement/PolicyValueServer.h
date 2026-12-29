@@ -1,6 +1,6 @@
 #pragma once
-#include "Core/Backend.h"
-#include "IO/Json.h"
+#include "Core/backend.h"
+#include "IO/json.h"
 #include "Networking/TcpServer.h"
 
 namespace elman {

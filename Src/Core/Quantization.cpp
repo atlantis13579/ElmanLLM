@@ -1,5 +1,6 @@
 #include "Core/Quantization.h"
 #include "Core/Graph.h"
+#include "Core/Autocast.h"
 #include "Core/TensorDispatch.h"
 #include "Kernals/affine_quantization.h"
 #include <cmath>
@@ -104,7 +105,51 @@ Tensor QuantizedTensor::embedding(const Tensor& indices, DType dtype) const {
     result_shape.push_back(shape()[1]);
     return dispatch_tensor("affine_embedding", result_shape, {codes_, scales_, zero_points_, indices}, {group_size_}, dtype);
 }
+namespace {
+// Decode one vector directly from storage. Keep the existing GEMM path for
+// batched prefill, autocast conversions, and differentiable operands.
+Tensor decode_vector(const QuantizedTensor& weight, const Tensor& input, const Tensor& bias,
+                     const Tensor& workspace, const std::vector<int>* widths) {
+    if (weight.shape().size() != 2 || input.shape().empty() || weight.shape()[1] <= 0 ||
+        input.shape().back() != weight.shape()[1] || input.numel() != size_t(weight.shape()[1]) ||
+        input.requires_grad() || bias.requires_grad() || !is_compute_float(input.dtype()) ||
+        input.backend() == Backend::Metal || autocast::should_cast({&input, &bias}, autocast::dtype())) {
+        return {};
+    }
+    const int features = weight.shape()[0];
+    require(!bias.defined() || (bias.dtype() == input.dtype() &&
+            (bias.shape() == Shape{features} || (!widths && bias.shape().empty()))), "Invalid quantized projection bias");
+    if (workspace.defined()) {
+        require(workspace.shape() == weight.shape() && workspace.dtype() == input.dtype() &&
+                workspace.backend() == weight.backend() && workspace.device() == weight.codes().device() &&
+                !workspace.requires_grad(), "Invalid quantized projection workspace");
+    }
+    if (widths) {
+        require(!widths->empty() && widths->size() < size_t(KernelParams::kAttributeCount), "Invalid packed projection count");
+        int remaining = features;
+        for (int width : *widths) {
+            require(width >= 0 && width <= remaining, "Invalid packed projection width");
+            remaining -= width;
+        }
+        require(!remaining, "Packed projection widths differ from weight shape");
+    }
+    weight.validate();
+    Tensor result = dispatch_tensor("affine_gemv", {features},
+        {weight.codes(), weight.scales(), weight.zero_points(), input}, {weight.group_size()}, DType::Float32);
+    if (bias.defined()) {
+        result = add(result, cast(bias, DType::Float32));
+    }
+    Shape shape = widths ? Shape{features} : input.shape();
+    shape.back() = features;
+    return reshape(cast(result, input.dtype()), shape);
+}
+} // namespace
+
 Tensor QuantizedTensor::linear(const Tensor& input, const Tensor& bias, const Tensor& workspace) const {
+    Tensor vector = decode_vector(*this, input, bias, workspace, nullptr);
+    if (vector.defined()) {
+        return vector;
+    }
     Tensor weight;
     if (workspace.defined()) {
         require(!input.requires_grad(), "Reusable quantized workspace requires inference input");
@@ -116,6 +161,10 @@ Tensor QuantizedTensor::linear(const Tensor& input, const Tensor& bias, const Te
 }
 Tensor QuantizedTensor::packed_linear(const Tensor& input, const std::vector<int>& widths,
                                       const Tensor& bias, const Tensor& workspace) const {
+    Tensor vector = decode_vector(*this, input, bias, workspace, &widths);
+    if (vector.defined()) {
+        return vector;
+    }
     Tensor weight;
     if (workspace.defined()) {
         require(!input.requires_grad(), "Reusable quantized workspace requires inference input");

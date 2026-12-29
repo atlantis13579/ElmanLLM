@@ -1,5 +1,7 @@
 #include "Kernals/recurrent_ops.h"
 
+#include "Core/Autograd.h"
+#include "Core/LowPrecisionFloat.h"
 #include "Core/Device.h"
 #include "Core/TensorDispatch.h"
 #include <algorithm>
@@ -17,10 +19,18 @@ void same_device(const Tensor& a, const Tensor& b) {
 }
 
 Tensor sigmoid(const Tensor& input) {
-    require(is_compute_float(input.dtype()), "Sigmoid requires floating input");
+    require(is_differentiable_float(input.dtype()), "Sigmoid requires floating input");
     DeviceScope owner(input.backend(), input.device());
-    const Tensor denominator = add(exp(mul(cast(input, DType::Float32), -1)), 1);
-    return cast(div(Tensor::ones({}, input.backend()), denominator), input.dtype());
+    const DType computation = input.dtype() == DType::Float64 ? DType::Float64 : DType::Float32;
+    const Tensor x = cast(input, computation);
+    const Tensor one = Tensor::ones({}, input.backend(), false, computation);
+    const Tensor z = exp(mul(abs(x.detach()), -1));
+    const Tensor positive = ge(x.detach(), Tensor::zeros({}, input.backend(), false, computation));
+    const Tensor y = div(where(positive, one, z), add(one, z));
+    const Tensor result = graph::tracked(y.detach(), {x}, [x, y, one](const Tensor& upstream) {
+        autograd::accumulate(x, mul(upstream, mul(y, sub(one, y))));
+    });
+    return cast(result, input.dtype());
 }
 
 RecurrentOutput causal_depthwise_conv1d(const Tensor& input, const Tensor& weight, const Tensor& state) {

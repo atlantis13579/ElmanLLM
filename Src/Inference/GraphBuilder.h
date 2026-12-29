@@ -1,6 +1,6 @@
 #pragma once
 
-#include "IO/Json.h"
+#include "IO/json.h"
 #include "Inference/GraphSession.h"
 
 namespace elman {

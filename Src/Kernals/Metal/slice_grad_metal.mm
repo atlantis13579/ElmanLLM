@@ -28,4 +28,9 @@ Tensor lower_slice_grad(Graph m, const Operands& inputs, const KernelParams& p) 
                           strides:strides
                              name:nil];
 }
+Tensor lower_axis_write(Graph m, const Operands& inputs, const KernelParams& params) {
+  KernelParams copy = params;
+  copy.v[KernelParams::kAttributeSlot + 2] = 1;
+  return lower_slice_grad(m, inputs, copy);
+}
 }  // namespace elman::metal

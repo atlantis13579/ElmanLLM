@@ -18,7 +18,7 @@ Tensor lower_translation_beam_topk(Graph m, const Operands& inputs, const Kernel
   const int batch = p.output_shape(0);
   Tensor maximum = m.max(logits, @[ @1 ]);
   Tensor shifted = m.sub(logits, maximum);
-  Tensor normalizer = m.add(maximum, m.log(m.sum(m.exp(shifted), @[ @1 ])));
+  Tensor log_sum = m.log(m.sum(m.exp(shifted), @[ @1 ]));
   Tensor positions = m.index(logits.shape, 1);
   Tensor work = logits;
   Tensor negative_infinity = m.number(-INFINITY);
@@ -28,7 +28,7 @@ Tensor lower_translation_beam_topk(Graph m, const Operands& inputs, const Kernel
   for (int i = 0; i < count; ++i) {
     Tensor best = m.max(work, @[ @1 ]);
     Tensor id = m.min(m.select(m.equal(work, best), positions, invalid_id), @[ @1 ]);
-    [chosen_scores addObject:m.sub(best, normalizer)];
+    [chosen_scores addObject:m.sub(m.sub(best, maximum), log_sum)];
     [chosen_ids addObject:m.cast(id, MPSDataTypeFloat32)];
     work = m.select(m.equal(positions, id), negative_infinity, work);
   }

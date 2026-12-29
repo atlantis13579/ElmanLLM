@@ -1,4 +1,4 @@
-#include "Core/Backend.h"
+#include "Core/backend.h"
 #include "Core/LocalFunction.h"
 #include <algorithm>
 #include <cmath>
@@ -56,6 +56,27 @@ void close(const std::string& label,const std::vector<float>& actual,const std::
         if(!std::isfinite(actual[i])||std::fabs(actual[i]-expected[i])>tolerance*(1.0f+std::fabs(expected[i])))
             throw std::runtime_error(label+": native mismatch at "+std::to_string(i)+", actual="+std::to_string(actual[i])+", expected="+std::to_string(expected[i]));
 }
+void private_stage(Backend backend, const std::string& op, const std::vector<int>& shape,
+                   const std::vector<Input>& inputs, const std::vector<int>& attributes,
+                   const std::vector<float>& expected) {
+    if (backend == Backend::Metal) {
+        // MPSGraph composes the public operations without these raw stages.
+        try {
+            call(backend, op, shape, inputs, attributes);
+        } catch (const std::invalid_argument& error) {
+            const std::string message = error.what();
+            if (message == "Invalid SDPA stage backend or dtype" ||
+                message.find("Metal does not implement " + op + "(") == 0) {
+                visited.insert(op);
+                return;
+            }
+            throw;
+        }
+        throw std::runtime_error("Unexpected Metal stage: " + op);
+    }
+    close(op, call(backend, op, shape, inputs, attributes), expected, 2e-5f);
+}
+
 void flux_kernel_reference(Backend backend) {
     Input q{{1,1,1,128}, std::vector<float>(128)};
     Input table{{1,1,128}, std::vector<float>(128)};
@@ -166,6 +187,8 @@ void test_kernel_reference(elman::Backend backend) {
         {{{2,3},{-1,0,1,2,3,4}},scale,zero},{3},DType::QInt8),{-4,-2,0,2,4,6},0);
     close("affine_dequantize",call(backend,"affine_dequantize",{2,3},{quantized,scale,zero},{3}),{-1,0,1,2,3,4},0);
     close("affine_relu",call(backend,"affine_relu",{2,3},{quantized,scale,zero},{3},DType::QInt8),{-2,-2,0,2,4,6},0);
+    close("affine_gemv",call(backend,"affine_gemv",{2},
+        {quantized,scale,zero,{{3},{1,2,3}}},{3}),{2,20},0);
     close("affine_embedding",call(backend,"affine_embedding",{2,3},
         {quantized,scale,zero,{{2},{1,0},DType::Int32}},{3}),{2,3,4,-1,0,1},0);
     close("paged_attention",call(backend,"paged_attention",{1,2,2,2},
@@ -222,6 +245,9 @@ void test_kernel_reference(elman::Backend backend) {
     close("relu",call(backend,"relu",{3},{signed_values}),{0,0,2});
     close("leaky_relu",call(backend,"leaky_relu",{3},{signed_values},{bits(0.1f)}),{-0.2f,0,2});
     for(const char* name:{"silu","swish"})close(name,call(backend,name,{3},{signed_values}),{-2/(1+std::exp(2.0f)),0,2/(1+std::exp(-2.0f))});
+    close("tanh", call(backend, "tanh", {3}, {signed_values}),
+          {std::tanh(-2.f), 0.f, std::tanh(2.f)});
+    close("axis_write", call(backend, "axis_write", {2, 4}, {{{2, 2}, {1, 2, 3, 4}}}, {1, 1}), {0, 1, 2, 0, 0, 3, 4, 0});
     close("silu_mul",call(backend,"silu_mul",{3},{signed_values,two}),{-4/(1+std::exp(2.0f)),0,4/(1+std::exp(-2.0f))});
     for(elman::DType dtype:{DType::Float32,DType::Float16,DType::BFloat16})
         close("rotary_embedding",call(backend,"rotary_embedding",{2,4},{{{2,4},{1,2,3,4,5,6,7,8},dtype},{{4},{1,0,1,0},dtype},{{4},{0,1,0,1},dtype}},{},dtype),{1,-4,3,2,5,-8,7,6},0);
@@ -259,6 +285,14 @@ void test_kernel_reference(elman::Backend backend) {
     close("maximum ties gradient",call(backend,"reduce_grad",{3},{{{3},{2,2,1}},{{},{2}},{{},{4}}},{0,0,2}),{2,2,0});
     close("triu",call(backend,"triu",{2,2},{matrix},{0}),{1,2,0,4});
     close("tril",call(backend,"tril",{2,2},{matrix},{-1}),{0,0,3,0});
+    const float inf = std::numeric_limits<float>::infinity();
+    private_stage(backend, "sdpa_weights", {2, 2}, {{{2, 2}, {0, 0, -inf, -inf}}},
+                  {bits(1), 0, 0, 0, 0, 0, 1}, {.5f, .5f, 0, 0});
+    private_stage(backend, "sdpa_gradient", {2, 2}, {{{2, 2}, {.25f, .75f, 1, 0}}, {{2, 2}, {2, 6, 1, inf}}},
+                  {bits(1), 0, 0, 0, bits(1)}, {-.75f, .75f, 0, 0});
+    private_stage(backend, "log_sigmoid", {3}, {{{3}, {-120, 0, 20}}}, {}, {-120, -std::log(2.f), -2.0611536e-9f});
+    private_stage(backend, "expert_pair", {2, 1, 2}, {{{1, 2, 3}, {1, 1, 0, -2, 3, 1}}},
+                  {0}, {1, 3, std::log(2.f), std::log1p(std::exp(-2.f))});
     close("softmax",call(backend,"softmax",{2,2},{{{2,2},{0,0,0,0}}},{1}),{0.5f,0.5f,0.5f,0.5f});
     close("log_softmax",call(backend,"log_softmax",{2,2},{{{2,2},{0,0,0,0}}},{1}),{-std::log(2.0f),-std::log(2.0f),-std::log(2.0f),-std::log(2.0f)});
     std::vector<float> uniform=call(backend,"uniform",{1024},{},{42,0,bits(0),bits(1)});

@@ -7,7 +7,7 @@
 #include "IO/AtomicFile.h"
 #include "Core/LocalFunction.h"
 #include "IO/Gguf.h"
-#include "IO/Json.h"
+#include "IO/json.h"
 #include "IO/TensorArchive.h"
 #include "Models/LLM/Qwen2.h"
 

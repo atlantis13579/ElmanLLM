@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Core/Backend.h"
+#include "Core/backend.h"
 #include <cstdint>
 
 #ifdef __CUDACC__
@@ -10,7 +10,7 @@
 #endif
 
 namespace elman {
-enum class AffineQuantization { None, Quantize, Dequantize, Embedding, Relu };
+enum class AffineQuantization { None, Quantize, Dequantize, Embedding, Relu, Gemv };
 
 ELMAN_QUANT_HD inline constexpr unsigned quantized_storage_bits(DType dtype) {
     switch (dtype) {
@@ -45,6 +45,9 @@ inline AffineQuantization affine_quantization_operation(const std::string& name)
     if (name == "affine_quantize") return AffineQuantization::Quantize;
     if (name == "affine_dequantize") return AffineQuantization::Dequantize;
     if (name == "affine_embedding") return AffineQuantization::Embedding;
+    if (name == "affine_gemv") {
+        return AffineQuantization::Gemv;
+    }
     return AffineQuantization::None;
 }
 // Metadata broadcasts to [flattened_rows, ceil(columns / group_size)].

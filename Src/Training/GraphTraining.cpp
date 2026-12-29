@@ -1,4 +1,5 @@
 #include "Training/GraphTraining.h"
+#include "Core/RandomStream.h"
 #include "Backends/CpuParallel.h"
 #include "Core/Device.h"
 #include "Inference/GraphSession.h"
@@ -103,9 +104,11 @@ int train_graph(const std::filesystem::path& configuration, const RunOptions& op
         }
         return values;
     };
-    auto execute = [&](bool training) {
+    auto execute = [&](bool training, uint64_t step = 0) {
         const auto arguments = inputs();
-        if (source) return source->forward(arguments, training, seed);
+        if (source) {
+            return source->forward(arguments, training, training_seed(seed, step));
+        }
         return training ? imported->run_with_grad(arguments) : imported->run(arguments);
     };
     const std::string loss_name = training.string_or("loss", "loss");
@@ -129,7 +132,7 @@ int train_graph(const std::filesystem::path& configuration, const RunOptions& op
     const auto start = std::chrono::steady_clock::now();
     for (int step = 0; step < steps; ++step) {
         for (auto& parameter : model.parameters()) parameter.value.zero_grad();
-        auto result = execute(true);
+        auto result = execute(true, uint64_t(step));
         auto loss = result.at(loss_name);
         if (loss.numel() != 1 || !loss.requires_grad()) throw std::invalid_argument("Training loss must be a differentiable scalar");
         const float value = loss.data().at(0);

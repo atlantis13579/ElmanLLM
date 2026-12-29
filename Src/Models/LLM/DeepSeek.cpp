@@ -1,3 +1,4 @@
+#include "Inference/LLM/DenseCache.h"
 #include "Models/LLM/DeepSeek.h"
 #include "Core/LocalFunction.h"
 #include "Inference/LLM/LatentAttention.h"
@@ -100,7 +101,6 @@ DeepSeekConfig DeepSeekConfig::from_json(const Json& value) {
         require(method == "greedy" || method == "group_limited_greedy" || method == "noaux_tc", "unsupported expert selection method");
         if (method == "greedy") c.routing.groups = c.routing.selected_groups = 1;
         c.routing.group_score = method == "noaux_tc" ? ExpertGroupScore::TopTwo : ExpertGroupScore::Maximum;
-        c.routing.zero_masked_groups = method == "group_limited_greedy";
         c.routing.normalize = value.bool_or("norm_topk_prob", false) && c.routing.top_k > 1;
         c.routing.scale_normalized = c.model_type == "deepseek_v3";
         c.routing.validate();
@@ -207,6 +207,11 @@ DeepSeek::DeepSeek(const std::string& directory, Backend backend, DType dtype, b
                 layer.correction = dense(p + "mlp.gate.e_score_correction_bias", {c.routing.experts}, DType::Float32);
             for (int id = 0; id < c.routing.experts; ++id)
                 layer.experts.push_back(expert(p + "mlp.experts." + std::to_string(id) + ".", c.expert_intermediate));
+#ifdef ELMAN_HAS_CUDA
+            if (backend == Backend::CUDA) {
+                layer.routed = detail::prepare_experts(layer.experts, dtype, c.hidden, c.expert_intermediate);
+            }
+#endif
             if (c.shared_experts) layer.shared = expert(p + "mlp.shared_experts.", c.shared_experts * c.expert_intermediate);
         } else layer.dense = expert(p + "mlp.", c.intermediate);
         layers_.push_back(std::move(layer));
@@ -298,12 +303,18 @@ DecoderOutput DeepSeek::forward(const Tensor& input_ids, const Tensor& attention
     DeviceTensorCopies cosine_copies(cosine), sine_copies(sine), padding_copies(padding);
     std::map<int, Tensor> workspaces;
     LocalFunction workspace_for{[&](int ordinal, size_t count) {
+        if (batch == 1 && sequence == 1 && backend_ != Backend::Metal) {
+            return Tensor{};
+        }
         Tensor& value = workspaces[ordinal];
         if (count && (!value.defined() || value.numel() < count)) value = Tensor::zeros({int(count)}, backend_, false, dtype_);
         return value;
     }};
     DecoderOutput result;
     result.cache.length = total;
+    const int limit = past ? past->append_limit : 0;
+    require(!limit || (limit <= c.max_positions && !trace && !capture_hidden), "Invalid reusable latent cache");
+    result.cache.append_limit = limit;
     LocalFunction feed_forward{[&](const Expert& weights, const Tensor& input, const Tensor& workspace) {
         Tensor gate = weights.gate.linear(input, {}, workspace), up = weights.up.linear(input, {}, workspace);
         return weights.down.linear(silu_mul(gate, up), {}, workspace);
@@ -333,16 +344,28 @@ DecoderOutput DeepSeek::forward(const Tensor& input_ids, const Tensor& attention
             old = {past->layers[index].key, past->layers[index].value};
             require(old.latent.defined() && old.rotary.defined() && old.latent.device() == ordinal && old.rotary.device() == ordinal,
                     "compressed cache layer belongs to a different device");
-            require(old.latent.defined() && old.latent.shape().size() == 3 && old.length() == previous, "compressed cache length differs");
+            require(old.latent.defined() && old.latent.shape().size() == 3 && (limit ? old.length() >= previous : old.length() == previous), "compressed cache length differs");
         }
-        LatentKVCache cached = append_latent_cache(previous ? &old : nullptr, latent, squeeze(rotary_key, 1));
-        result.cache.layers.push_back({cached.latent, cached.rotary});
+        LatentKVCache cached;
+        if (previous && limit) {
+            const Tensor compressed_keys = detail::append_cache(old.latent, latent, 1, previous, limit);
+            const Tensor rotary_keys = detail::append_cache(old.rotary, squeeze(rotary_key, 1), 1, previous, limit);
+            result.cache.layers.push_back({compressed_keys, rotary_keys});
+            cached = {detail::latent_prefix(compressed_keys, total), detail::latent_prefix(rotary_keys, total)};
+        } else {
+            cached = append_latent_cache(previous ? &old : nullptr, latent, squeeze(rotary_key, 1));
+            result.cache.layers.push_back({cached.latent, cached.rotary});
+        }
         emit("query_plain", plain_query); emit("query_rotary", rotary_query);
         emit("latent_cache", cached.latent); emit("rotary_cache", cached.rotary);
         Tensor attended;
         if (absorbed_attention_) {
             std::pair<Tensor, Tensor> weights = layer.absorbed_weights;
-            if (!weights.first.defined()) weights = split_latent_projection(layer.latent_b.materialize(workspace), c);
+            if (!weights.first.defined()) {
+                const Tensor projection = !workspace.defined() && layer.latent_b.affine.defined() ?
+                    layer.latent_b.affine.dequantize(dtype_) : layer.latent_b.materialize(workspace);
+                weights = split_latent_projection(projection, c);
+            }
             attended = latent_attention(plain_query, rotary_query, cached, weights.first, weights.second, padding, c.attention_scale(), previous);
         } else {
             Tensor expanded = transpose(reshape(layer.latent_b.linear(cached.latent, {}, workspace),
@@ -369,7 +392,16 @@ DecoderOutput DeepSeek::forward(const Tensor& input_ids, const Tensor& attention
             Tensor flat = reshape(normalized, {batch * sequence, c.hidden});
             ExpertRoutes routes = route_experts(linear(cast(flat, DType::Float32), layer.router), c.routing, layer.correction);
             emit("expert_indices", routes.indices); emit("expert_weights", routes.weights);
-            feed = evaluate_experts(flat, routes, [&](int id, const Tensor& selected) { return feed_forward(layer.experts[id], selected, workspace); });
+#ifdef ELMAN_HAS_CUDA
+            if (layer.routed) {
+                feed = detail::routed_mlp(*layer.routed, flat, routes);
+            }
+#endif
+            if (!feed.defined()) {
+                feed = evaluate_experts(flat, routes, [&](int id, const Tensor& selected) {
+                    return feed_forward(layer.experts[id], selected, workspace);
+                });
+            }
             if (c.shared_experts) feed = add(feed, feed_forward(layer.shared, flat, workspace));
             feed = reshape(feed, hidden.shape());
         } else feed = feed_forward(layer.dense, normalized, workspace);

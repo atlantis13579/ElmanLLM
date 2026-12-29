@@ -2,7 +2,7 @@
 
 #include <string>
 
-#include "Models/Model.h"
+#include "Models/model.h"
 
 namespace elman {
 

@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "Core/Tensor.h"
+#include "Core/tensor.h"
 
 namespace elman {
 

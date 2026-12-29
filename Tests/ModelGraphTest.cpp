@@ -5,7 +5,7 @@
 #include <stdexcept>
 
 #include "Fusion/Fusion.h"
-#include "IO/Checkpoint.h"
+#include "IO/checkpoint.h"
 #include "Inference/InferenceSession.h"
 #include "Models/GraphModel.h"
 #include "Runtime/RunContext.h"

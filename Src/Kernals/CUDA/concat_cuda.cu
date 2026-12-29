@@ -1,6 +1,27 @@
 #include "kernel.cuh"
 
 namespace elman {
+__global__ void write_axis_cuda(uint32_t* out, const uint32_t* a, KernelParams p, int count) {
+  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < unsigned(count)) {
+    const int axis = p.attribute(0);
+    const int inner = p.input_stride(KernelInput::A, axis);
+    const int width = p.input_shape(KernelInput::A, axis) * inner;
+    const int destination = (int(i) / width * p.output_shape(axis) + p.attribute(1)) * inner + int(i) % width;
+    COPY_INPUT_A(destination, i);
+  }
+}
+void launch_axis_write_cuda(uint32_t* out, const uint32_t* a, const uint32_t*, const uint32_t*,
+                            const KernelParams& p) {
+  int count = 1;
+  for (int d = 0; d < p.input_rank(KernelInput::A); ++d) {
+    count *= p.input_shape(KernelInput::A, d);
+  }
+  if (count > 0) {
+    write_axis_cuda<<<(unsigned(count) + 255u) / 256u, 256, 0, current_cuda_stream()>>>(out, a, p, count);
+  }
+}
+
 template<class Value>
 __global__ void concat_float_rows(Value* output, const Value* a, const Value* b, int count, int left, int right) {
   const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;

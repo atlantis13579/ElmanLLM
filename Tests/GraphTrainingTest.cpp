@@ -1,5 +1,5 @@
 #include "Inference/GraphSession.h"
-#include "IO/Json.h"
+#include "IO/json.h"
 #include "IO/NumPy.h"
 #include "Training/GraphTraining.h"
 #include <cmath>

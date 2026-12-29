@@ -1,5 +1,5 @@
 #pragma once
-#include "Core/Backend.h"
+#include "Core/backend.h"
 
 namespace elman {
 // Attribute 1: 0 encodes forward output, 1 retains FP32 probabilities, 2 computes a leaf gradient.

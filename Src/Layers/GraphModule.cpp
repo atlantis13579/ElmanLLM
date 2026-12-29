@@ -1,3 +1,4 @@
+#include "Kernals/OperatorContracts.h"
 #include "Layers/GraphModule.h"
 
 #include <algorithm>
@@ -6,6 +7,7 @@
 #include <stdexcept>
 
 #include "Core/TensorDispatch.h"
+#include "Core/RandomStream.h"
 #include "Layers/Layers.h"
 #include "Fusion/Fusion.h"
 
@@ -144,6 +146,7 @@ TensorMap GraphModule::run(const TensorMap& inputs, uint32_t seed) {
     throw std::invalid_argument("Graph input count mismatch");
   }
   TensorMap values;
+  uint32_t ordinal = 0;
   auto readers = readers_;
   for (const auto& name : inputs_) {
     values.emplace(name, inputs.at(name));
@@ -167,10 +170,15 @@ TensorMap GraphModule::run(const TensorMap& inputs, uint32_t seed) {
         if (!valid) throw std::invalid_argument(node.config.at("location").string() + ": function Tensor contract mismatch");
       } else if (node.module) {
         result.push_back(
-            (*node.module)(operands.empty() ? Tensor{} : operands[0], seed++));
+            (*node.module)(operands.empty() ? Tensor{} : operands[0], operation_seed(seed, ordinal++)));
       } else {
         result = execute_operation(node.type, operands, node.config, backend_,
-                                   seed++, training());
+                                   operation_seed(seed, ordinal++), training());
+      }
+      if (training() && node.type != "causal_mask") {
+        for (const Tensor& output : result) {
+          graph::check_gradient_path(operands, output);
+        }
       }
     } catch (const std::exception& error) {
       throw std::runtime_error("Layer " + node.name + " (" + node.type +

@@ -1,10 +1,10 @@
 #pragma once
 
-#include "Core/Tensor.h"
+#include "Core/tensor.h"
 #include "Core/Quantization.h"
 #include "Distributed/TensorParallel.h"
 #include "Inference/LLM/ProjectionWeight.h"
-#include "IO/Json.h"
+#include "IO/json.h"
 #include "Models/LLM/Decoder.h"
 #include "Inference/LLM/DevicePlacement.h"
 

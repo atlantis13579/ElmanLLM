@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Models/Model.h"
+#include "Models/model.h"
 #include "Optimizer/Optimizer.h"
 #include "Models/GraphModel.h"
 

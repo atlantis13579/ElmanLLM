@@ -5,7 +5,7 @@
 #include <array>
 #include <vector>
 
-#include "Core/Backend.h"
+#include "Core/backend.h"
 
 namespace elman::metal {
 using Tensor = MPSGraphTensor*;

@@ -1,5 +1,5 @@
 #pragma once
-#include "Core/Backend.h"
+#include "Core/backend.h"
 
 namespace elman {
 enum class Float64Spatial { None, Convolution, InputGradient, WeightGradient, MaximumPool, AveragePool, MaximumPoolGradient, AveragePoolGradient };

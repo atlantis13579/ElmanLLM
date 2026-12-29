@@ -1,0 +1,16 @@
+// Imported graph name, native graph function and pointwise kernel name.
+// Composite functions have no single native dispatch operation.
+ELMAN_POINTWISE(Relu, relu)
+ELMAN_POINTWISE(Exp, exp)
+ELMAN_POINTWISE(Sqrt, sqrt)
+ELMAN_POINTWISE(Tanh, tanh)
+ELMAN_POINTWISE(Abs, abs)
+ELMAN_POINTWISE(Silu, silu)
+ELMAN_POINTWISE(Gelu, gelu)
+ELMAN_POINTWISE(Log, log)
+ELMAN_POINTWISE(Rsqrt, rsqrt)
+ELMAN_COMPOSITE(ExactGelu, exact_gelu)
+ELMAN_COMPOSITE(QuickGelu, quick_gelu)
+ELMAN_COMPOSITE(Sigmoid, sigmoid)
+ELMAN_COMPOSITE(MeanAll, mean_all)
+ELMAN_COMPOSITE(SumAll, sum_all)

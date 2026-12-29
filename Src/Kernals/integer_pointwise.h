@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Core/LocalFunction.h"
-#include "Core/Backend.h"
+#include "Core/backend.h"
 #include "Kernals/integer_reduction.h"
 
 #ifdef __CUDACC__

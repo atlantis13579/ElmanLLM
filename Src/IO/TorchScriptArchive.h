@@ -4,7 +4,7 @@
 #include <memory>
 
 #include "IO/ZipArchive.h"
-#include "Core/Tensor.h"
+#include "Core/tensor.h"
 
 namespace elman::io {
 

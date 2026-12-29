@@ -30,7 +30,9 @@ def main():
                   (7, 17, 13, 5, False, 1, False, True),
                   (7, 17, 13, 5, False, 2, True, False),
                   (2, 1, 1, 1, False, 1, False, False),
-                  (5, 33, 7, 9, False, 0, True, True)]
+                  (5, 33, 7, 9, False, 0, True, True),
+                  (257, 513, 3, 2, True, 0, True, True),
+                  (257, 513, 3, 2, False, 1, False, True)]
     for length, keys, width, values, causal, mask_kind, gqa, broadcast in geometries:
         heads, kv_heads = 4, 2 if gqa else 4
         q = (torch.randn(2, heads, length, width) * .4).requires_grad_()

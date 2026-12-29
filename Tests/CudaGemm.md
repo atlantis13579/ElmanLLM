@@ -1,7 +1,7 @@
 # CUDA GEMM without cuBLAS
 
-`ELMAN_ENABLE_CUDA=ON` enables CUDA. `ELMAN_ENABLE_CUBLAS` defaults to `ON`;
-setting it to `OFF` selects `CudaGemm.cu` instead of `CudaGemm_cuBLAS.cu` and
+`ELMAN_ENABLE_CUDA=ON` enables CUDA. `ELMAN_ENABLE_CUBLAS` defaults to `OFF`.
+The default selects `CudaGemm.cu` instead of `CudaGemm_cuBLAS.cu` and
 removes both cuBLAS and cuBLASLt from the link. No BLAS headers, runtime loading,
 or external GEMM package are used by the native implementation. cuDNN is also
 disabled in this configuration because it can load cuBLAS transitively.

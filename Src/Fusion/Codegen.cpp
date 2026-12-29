@@ -165,6 +165,7 @@ __device__ bool choose_max(float a, int ai, float b, int bi) {
         case Op::Exp: expression="expf("+a(0)+")"; break;
         case Op::Tanh: expression="tanhf("+a(0)+")"; break;
         case Op::Erf: expression="erff("+a(0)+")"; break;
+        case Op::Erfc: expression="erfcf("+a(0)+")"; break;
         case Op::Sqrt: expression="sqrtf("+a(0)+")"; break;
         case Op::Rsqrt: expression="rsqrtf("+a(0)+")"; break;
         case Op::GreaterEqual: expression="("+a(0)+">="+a(1)+"?1.f:0.f)"; break;

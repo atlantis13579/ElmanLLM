@@ -6,7 +6,7 @@
 #include <vector>
 
 #include "Backends/CudaGemm.h"
-#include "Core/Tensor.h"
+#include "Core/tensor.h"
 #include "Core/Graph.h"
 #include "Core/Execution.h"
 

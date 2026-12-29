@@ -1,5 +1,5 @@
 #pragma once
-#include "Core/Backend.h"
+#include "Core/backend.h"
 
 namespace elman {
 enum class LowPrecisionLoss { None, MeanSquaredError, MeanSquaredErrorGradient, CrossEntropy, CrossEntropyGradient };

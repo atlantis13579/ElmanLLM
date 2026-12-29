@@ -2,7 +2,7 @@
 
 namespace elman::metal {
 Tensor lower_tanh(Graph m, const Operands& inputs, const KernelParams&) {
-  Tensor a = inputs[0];
-  return [m.g tanhWithTensor:m.float_work(a) name:nil];
+  Tensor a = m.float_work(inputs[0]);
+  return [m.g tanhWithTensor:a name:nil];
 }
 }  // namespace elman::metal

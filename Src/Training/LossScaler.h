@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-#include "Models/Model.h"
+#include "Models/model.h"
 
 namespace elman {
 

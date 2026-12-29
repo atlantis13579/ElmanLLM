@@ -1,5 +1,5 @@
 #pragma once
-#include "Core/Backend.h"
+#include "Core/backend.h"
 
 namespace elman {
 enum class Float64Reduction { None, Sum, Mean, Product, Maximum, Minimum, Gradient, Cumsum, ReverseCumsum };

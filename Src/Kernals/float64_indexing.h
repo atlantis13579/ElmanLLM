@@ -1,5 +1,5 @@
 #pragma once
-#include "Core/Backend.h"
+#include "Core/backend.h"
 
 namespace elman {
 enum class Float64Indexing { None, GatherGradient, SelectionGradient, Scatter, ScatterAdd, ScatterGradient, SortGradient, RepeatGradient };

@@ -78,11 +78,16 @@ PpoResult ppo_update(Model& model, Optimizer& optimizer, const std::vector<PpoSt
         return {optimizer.state().step, policy, critic, norm};
     }
     Tensor log_probability = gaussian_log_probability(mean, Tensor::from_data({n, actions}, actions_data, backend), standard_deviation);
-    Tensor ratio = exp(sub(log_probability, Tensor::from_data({n}, old_log, backend)));
-    Tensor advantage = Tensor::from_data({n}, advantages, backend);
-    Tensor clipped = minimum(maximum(ratio, Tensor::from_data({n}, std::vector<float>(n, float(1 - clip)), backend)),
-                             Tensor::from_data({n}, std::vector<float>(n, float(1 + clip)), backend));
-    Tensor policy_loss = mul(mean_all(minimum(mul(ratio, advantage), mul(clipped, advantage))), -1);
+    const Tensor delta = sub(log_probability, Tensor::from_data({n}, old_log, backend));
+    const Tensor advantage = Tensor::from_data({n}, advantages, backend);
+    const Tensor zero = Tensor::zeros({}, backend);
+    const Tensor upper = Tensor::from_data({}, {float(std::log1p(clip))}, backend);
+    const Tensor lower = Tensor::from_data({}, {float(std::log1p(-clip))}, backend);
+    // Select the active side in log space before exponentiating. A negative
+    // advantage still penalizes arbitrarily large increases in probability.
+    const Tensor bounded = where(gt(advantage, zero), minimum(delta, upper),
+                                 where(lt(advantage, zero), maximum(delta, lower), zero));
+    const Tensor policy_loss = mul(mean_all(mul(exp(bounded), advantage)), -1);
     Tensor value_loss = mean_all(pow(sub(value, Tensor::from_data({n}, targets, backend)), 2));
     Tensor loss = add(policy_loss, mul(value_loss, value_coefficient));
     if (!std::isfinite(loss.data().front())) throw std::runtime_error("Non-finite PPO loss");

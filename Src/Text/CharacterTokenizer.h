@@ -4,7 +4,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include "IO/Json.h"
+#include "IO/json.h"
 
 namespace elman {
 

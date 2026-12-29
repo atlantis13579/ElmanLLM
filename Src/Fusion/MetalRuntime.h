@@ -1,5 +1,5 @@
 #pragma once
-#include "Core/Backend.h"
+#include "Core/backend.h"
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 
 namespace elman::fusion {

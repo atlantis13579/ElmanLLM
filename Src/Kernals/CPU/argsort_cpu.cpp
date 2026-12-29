@@ -13,10 +13,30 @@ void launch_argsort_cpu(uint32_t* out, const uint32_t* a, const uint32_t*,
   int axis = p.attribute(kernal_attr::sorting::kAxis);
   int length = p.input_shape(KernelInput::A, axis), inner = p.input_stride(KernelInput::A, axis);
   bool descending = p.attribute(kernal_attr::sorting::kDescending) != 0;
-  // The standard library still owns its merge scratch; reserve its upper bound.
-  MemoryReservation reservation(Backend::CPU, checked_memory_mul(size_t(length), sizeof(int32_t)));
   BufferPtr workspace = backend_workspace(Backend::CPU, checked_memory_mul(size_t(length), sizeof(int32_t)));
   int32_t* indices = static_cast<int32_t*>(workspace->raw_pointer());
+  const int prefix = p.attribute(kernal_attr::sorting::kPrefix);
+  if (prefix) {
+    // Float32 contiguous rows. Break ties explicitly since partial_sort is unstable.
+    for (int row = 0; row < p.output_count() / prefix; ++row) {
+      const float* values = reinterpret_cast<const float*>(a) + row * length;
+      std::iota(indices, indices + length, 0);
+      std::partial_sort(indices, indices + prefix, indices + length, [=](int i, int j) {
+        const float x = values[i], y = values[j];
+        if (x == y || (std::isnan(x) && std::isnan(y))) {
+          return i < j;
+        }
+        if (std::isnan(x) || std::isnan(y)) {
+          return descending ? std::isnan(x) : std::isnan(y);
+        }
+        return descending ? x > y : x < y;
+      });
+      std::copy_n(indices, prefix, out + row * prefix);
+    }
+    return;
+  }
+  // Reserve the upper bound of the standard library's merge scratch.
+  MemoryReservation reservation(Backend::CPU, checked_memory_mul(size_t(length), sizeof(int32_t)));
   for (int group = 0; group < p.output_count() / length; ++group) {
     int base = group / inner * length * inner + group % inner;
     std::iota(indices, indices + length, 0);

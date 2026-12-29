@@ -1,4 +1,6 @@
 #include "IO/CTranslate2.h"
+#include "Models/Translation/Transformer.h"
+#include <map>
 #include "Core/TensorDispatch.h"
 #include "Kernals/inference_ops.h"
 
@@ -88,6 +90,60 @@ void translation_norm_parity(Backend backend) {
         }
     }
 }
+void translation_beam_scores(const std::filesystem::path& directory, Backend backend) {
+    // A one-layer, width-one model exercises the public candidate selection
+    // path, including CPU scoring, without depending on pretrained weights.
+    constexpr int vocabulary = 513;
+    const Tensor zero = Tensor::zeros({}), one = Tensor::ones({});
+    std::map<std::string, Tensor> weights;
+    for (const std::string side : {"encoder/", "decoder/"}) {
+        weights[side + "num_heads"] = weights[side + "scale_embeddings"] = one;
+        weights[side + "pre_norm"] = weights[side + "activation"] = zero;
+        weights[side + "position_encodings/encodings"] = Tensor::zeros({1, 1});
+        const std::string layer = side + "layer_0/";
+        for (const std::string op : {"self_attention/", "ffn/", "attention/"}) {
+            if (op == "attention/" && side == "encoder/") {
+                continue;
+            }
+            const std::string prefix = layer + op;
+            weights[prefix + "layer_norm/gamma"] = Tensor::ones({1});
+            weights[prefix + "layer_norm/beta"] = Tensor::zeros({1});
+            weights[prefix + "linear_0/weight"] = Tensor::zeros({op == "self_attention/" ? 3 : 1, 1});
+            weights[prefix + "linear_1/weight"] = Tensor::zeros({op == "attention/" ? 2 : 1, 1});
+        }
+    }
+    weights["encoder/multi_query_attention"] = weights["decoder/alibi"] = zero;
+    weights["decoder/start_from_zero_embedding"] = zero;
+    weights["decoder/layer_0/attention/linear_2/weight"] = Tensor::zeros({1, 1});
+    weights["decoder/embeddings/weight"] = Tensor::zeros({vocabulary, 1});
+    std::ofstream out(directory / "model.bin", std::ios::binary);
+    integer(out, 6, 4);
+    name(out, "TransformerSpec");
+    integer(out, 7, 4);
+    integer(out, weights.size(), 4);
+    for (const std::pair<const std::string, Tensor>& item : weights) {
+        tensor(out, item.first, 0, item.second);
+    }
+    integer(out, 0, 4);
+    out.close();
+    check(bool(out), "Could not write translation model");
+
+    TranslationTransformer model(directory, backend, DType::Float32);
+    std::vector<float> scores(3 * vocabulary, 1e20f);
+    std::fill_n(scores.begin() + vocabulary, vocabulary, -1e20f);
+    std::fill_n(scores.begin() + 2 * vocabulary, vocabulary, 0.f);
+    for (int id : {2, 32, 256, 512}) {
+        scores[2 * vocabulary + id] = 1e8f;
+    }
+    const TranslationCandidates candidates = model.select_candidates(Tensor::from_data({3, vocabulary}, scores, backend), 4);
+    check(candidates.log_probabilities.size() == 12, "Missing translation candidates");
+    for (int i = 0; i < 12; ++i) {
+        const double expected = -std::log(i < 8 ? double(vocabulary) : 4.);
+        check(std::abs(candidates.log_probabilities[i] - expected) < 2e-5, "Beam score lost its log normalizer");
+    }
+    check(candidates.ids == std::vector<int32_t>{0, 1, 2, 3, 0, 1, 2, 3, 2, 32, 256, 512}, "Unstable beam ties");
+}
+
 void translation_candidates_parity(Backend backend) {
     constexpr int batch = 2, vocabulary = 32, count = 4;
     std::vector<float> scores(batch * vocabulary);
@@ -156,6 +212,7 @@ int main(int argc, char** argv) {
         }
         const auto directory = std::filesystem::u8path(argv[2]);
         std::filesystem::create_directories(directory);
+        translation_beam_scores(directory, backend);
         const auto path = directory / "model.bin";
         fixture(path);
         const CTranslate2File file(path);

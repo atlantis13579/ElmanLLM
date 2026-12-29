@@ -3,7 +3,7 @@
 #include "Core/Execution.h"
 #include "Core/Graph.h"
 #include "Core/TensorDispatch.h"
-#include "IO/Json.h"
+#include "IO/json.h"
 #include "Inference/LLM/Sampling.h"
 #include "Optimizer/Optimizer.h"
 

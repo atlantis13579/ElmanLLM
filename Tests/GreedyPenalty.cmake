@@ -1,0 +1,25 @@
+# Use the deterministic one-layer decoder from NumericalRegressionTest.
+set(model "${DIR}/penalty")
+file(MAKE_DIRECTORY "${model}")
+file(COPY "${DIR}/qwen/config.json" "${DIR}/qwen/model.safetensors" DESTINATION "${model}")
+file(WRITE "${model}/generation_config.json" [=[{"repetition_penalty":100}]=])
+file(WRITE "${DIR}/prompts.json" [=[{"input_ids":[2,4,5,1,2]}]=])
+function(decode name)
+    execute_process(COMMAND "${ELMAN}" generate "${model}" --input "${DIR}/prompts.json"
+        --backend "${BACKEND}" --dtype float32 --max-new-tokens 6 --max-context 64
+        --output "${DIR}/${name}.json" ${ARGN}
+        RESULT_VARIABLE result ERROR_VARIABLE error OUTPUT_VARIABLE output)
+    if(NOT result EQUAL 0)
+        message(FATAL_ERROR "${name} failed ${result} ${error} ${output}")
+    endif()
+    file(READ "${DIR}/${name}.json" report)
+    string(JSON ids GET "${report}" results 0 generated_ids)
+    set(${name} "${ids}" PARENT_SCOPE)
+endfunction()
+decode(configured)
+decode(explicit --repetition-penalty 100)
+decode(neutral --repetition-penalty 1)
+decode(top1 --sample --top-k 1 --repetition-penalty 100)
+if(NOT configured STREQUAL explicit OR NOT top1 STREQUAL explicit OR neutral STREQUAL explicit)
+    message(FATAL_ERROR "Greedy repetition penalty mismatch ${configured} ${explicit} ${neutral} ${top1}")
+endif()

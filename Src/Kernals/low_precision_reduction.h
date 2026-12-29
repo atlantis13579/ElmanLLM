@@ -1,5 +1,5 @@
 #pragma once
-#include "Core/Backend.h"
+#include "Core/backend.h"
 
 namespace elman {
 enum class LowPrecisionReduction { None, Sum, Mean, Product, Maximum, Minimum, Amax, Amin, Gradient, Cumsum, ReverseCumsum };

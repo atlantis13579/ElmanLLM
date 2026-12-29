@@ -1,5 +1,5 @@
 #include "Core/Memory.h"
-#include "Core/Tensor.h"
+#include "Core/tensor.h"
 #include "Backends/CpuMath.h"
 #include <atomic>
 #include <functional>

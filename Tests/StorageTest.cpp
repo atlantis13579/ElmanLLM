@@ -1,6 +1,6 @@
-#include "Core/Tensor.h"
+#include "Core/tensor.h"
 #include "Core/Execution.h"
-#include "IO/Json.h"
+#include "IO/json.h"
 
 #include <cstring>
 #include <functional>

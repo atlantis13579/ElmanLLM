@@ -1,5 +1,6 @@
 #pragma once
 #include "Kernals/float64_reduction.h"
+#include "Kernals/product_math.h"
 #include <cmath>
 
 #ifdef __CUDACC__
@@ -19,12 +20,16 @@ ELMAN_REDUCTION_HD inline int float64_reduction_inner(const KernelParams& p) {
 }
 ELMAN_REDUCTION_HD inline double float64_reduce_row(Float64Reduction op, const double* input,
                                                      int base, int length, int inner) {
-    double value = op == Float64Reduction::Product ? 1. : op == Float64Reduction::Maximum ? -INFINITY :
+    if (op == Float64Reduction::Product) {
+        return product_math::reduce<double>(base, length, inner, [&](int index) {
+            return input[index];
+        });
+    }
+    double value = op == Float64Reduction::Maximum ? -INFINITY :
         op == Float64Reduction::Minimum ? INFINITY : 0.;
     for (int j = 0; j < length; ++j) {
         const double x = input[base + j * inner];
-        if (op == Float64Reduction::Product) value *= x;
-        else if (op == Float64Reduction::Maximum) value = value != value || value >= x ? value : x;
+        if (op == Float64Reduction::Maximum) value = value != value || value >= x ? value : x;
         else if (op == Float64Reduction::Minimum) value = value != value || value <= x ? value : x;
         else value += x;
     }
@@ -51,21 +56,14 @@ ELMAN_REDUCTION_HD inline double float64_reduce_gradient(int i, const double* in
         }
         return 0.;
     }
-    if (kind == 4) {
-        // The reference switches the entire tensor to exclusive products when
-        // any input is zero, including rows containing NaNs or infinities.
-        int count = 1;
-        for (int d = 0; d < p.input_rank(KernelInput::A); ++d) count *= p.input_shape(KernelInput::A, d);
-        bool zero = false;
-        for (int j = 0; j < count && !zero; ++j) zero = input[j] == 0.;
-        if (!zero) return (value * saved[target]) / input[i];
-        const int position = (i - base) / inner;
-        double left = 1., right = 1.;
-        for (int j = 0; j < position; ++j) left *= input[base + j * inner];
-        for (int j = length - 1; j > position; --j) right *= input[base + j * inner];
-        return value * (left * right);
-    }
     return value;
+}
+ELMAN_REDUCTION_HD inline void float64_product_gradient(double* output, const double* input, const double* upstream,
+                                                        int row, int length, int inner) {
+    const int base = row / inner * length * inner + row % inner;
+    product_math::gradient(output, upstream[row], base, length, inner, [&](int index) {
+        return input[index];
+    });
 }
 ELMAN_REDUCTION_HD inline void float64_scan_row(double* output, const double* input, int row,
                                                 int length, int inner, bool reverse) {

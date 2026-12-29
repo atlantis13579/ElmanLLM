@@ -2,9 +2,10 @@
 
 #include "Models/LLM/Decoder.h"
 #include "Inference/LLM/Experts.h"
+#include "Inference/LLM/RoutedMLP.h"
 #include "Inference/LLM/ProjectionWeight.h"
 #include "Inference/LLM/DevicePlacement.h"
-#include "IO/Json.h"
+#include "IO/json.h"
 
 namespace elman {
 struct DeepSeekConfig : DecoderConfig {
@@ -42,7 +43,7 @@ public:
         const DecoderCache* past = nullptr, bool capture_hidden = false, DecoderLogits logits = DecoderLogits::All,
         const DecoderTrace& trace = {}) const override;
 private:
-    struct Expert { ProjectionWeight gate, up, down; };
+    using Expert = detail::ExpertMLP;
     struct Layer {
         Tensor input_norm, post_norm, query_norm, latent_norm;
         std::pair<Tensor, Tensor> absorbed_weights;
@@ -50,6 +51,7 @@ private:
         Tensor query_bias, latent_bias, output_bias, router, correction;
         Expert dense, shared;
         std::vector<Expert> experts;
+        std::shared_ptr<const detail::CudaExpertTable> routed;
     };
     DeepSeekConfig config_;
     Backend backend_;

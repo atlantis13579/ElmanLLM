@@ -24,6 +24,15 @@ size_t shape_element_count(const Shape& shape) {
             "Tensor exceeds 32-bit indexing limit");
     n *= size_t(d);
   }
+  // A leading zero can hide a trailing product too large for the kernel strides.
+  if (!n) {
+    size_t stride = 1;
+    for (Shape::const_reverse_iterator it = shape.rbegin(); it != shape.rend() && *it; ++it) {
+      require(stride <= size_t(std::numeric_limits<int>::max()) / size_t(*it),
+              "Tensor stride exceeds 32-bit indexing limit");
+      stride *= size_t(*it);
+    }
+  }
   return n;
 }
 static void require_defined(const Tensor& x) {

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Core/Tensor.h"
+#include "Core/tensor.h"
 #include <functional>
 
 namespace elman {
@@ -13,7 +13,7 @@ struct ExpertRoutingOptions {
     ExpertGroupScore group_score = ExpertGroupScore::Maximum;
     bool normalize = false;
     bool scale_normalized = true;
-    bool zero_masked_groups = false;
+    bool zero_masked_groups = false; // Legacy source compatibility. Excluded groups are always ineligible.
     float scale = 1;
     float normalization_epsilon = 1e-20f;
     void validate() const;
@@ -27,11 +27,12 @@ struct ExpertRoutes {
 
 // Routing scores, group selection and weights execute on the operand backend.
 // Correction bias affects selection only, never the returned mixture weights.
+// If every selected logit is -infinity, the mixture weights are all zero.
 ExpertRoutes route_experts(const Tensor& logits, const ExpertRoutingOptions& options,
                           const Tensor& correction_bias = {});
 
 // Sparse inference: invoke only experts receiving tokens. Host metadata contains
-// route IDs and row lists, never hidden activations or expert calculations.
+// only IDs and a single pair of row permutations for arbitrary callbacks.
 // The callback returns [selected_tokens, hidden] on the input backend/dtype.
 Tensor evaluate_experts(const Tensor& input, const ExpertRoutes& routes,
                         const std::function<Tensor(int, const Tensor&)>& expert);

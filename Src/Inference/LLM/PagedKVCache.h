@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Core/Tensor.h"
+#include "Core/tensor.h"
 #include "Core/Memory.h"
 #include "Inference/LLM/CacheBlockPool.h"
 #include "Inference/LLM/PagedAttention.h"

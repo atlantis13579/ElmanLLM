@@ -1,5 +1,5 @@
 #pragma once
-#include "Core/Tensor.h"
+#include "Core/tensor.h"
 
 namespace elman {
 DType complex_promoted_dtype(const Tensor& a, const Tensor& b);

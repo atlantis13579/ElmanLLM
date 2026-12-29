@@ -1,4 +1,4 @@
-#include "Models/Model.h"
+#include "Models/model.h"
 #include "Models/GraphModel.h"
 #include <stdexcept>
 

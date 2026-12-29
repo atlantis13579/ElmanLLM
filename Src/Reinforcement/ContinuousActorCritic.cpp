@@ -1,4 +1,4 @@
-#include "Models/Model.h"
+#include "Models/model.h"
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -36,7 +36,12 @@ public:
             const Tensor weight = training ? weight_[i] : weight_[i].detach();
             const Tensor bias = training ? bias_[i] : bias_[i].detach();
             x = add(matmul(x, weight), bias);
-            if (i + 1 < weight_.size()) x = where(gt(x, Tensor::zeros(x.shape(), x.backend())), x, sub(exp(x), 1));
+            if (i + 1 < weight_.size()) {
+                const Tensor zero = Tensor::zeros({}, x.backend());
+                const Tensor positive = gt(x, zero);
+                const Tensor negative = where(positive, zero, x);
+                x = where(positive, x, sub(exp(negative), 1));
+            }
         }
         return x;
     }

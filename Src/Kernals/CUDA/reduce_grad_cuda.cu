@@ -1,5 +1,7 @@
 #include "kernel.cuh"
 
+#include "Kernals/product_math.h"
+
 namespace elman {
 __global__ void kernel_reduce_grad_cuda(uint32_t* out, const uint32_t* a,
                                         const uint32_t* b, const uint32_t* c,
@@ -44,23 +46,33 @@ __global__ void kernel_reduce_grad_cuda(uint32_t* out, const uint32_t* a,
       }
       value = i == selected ? value : 0.0f;
     }
-    if (kind == 4) {
-      int base =
-          axis < 0 ? 0 : (target / inner) * length * inner + target % inner;
-      float product = 1.0f;
-      for (int j = 0; j < length; ++j) {
-        if (base + j * inner != i) {
-          product *= READ_A(base + j * inner);
-        }
-      }
-      value *= READ_A(i) == 0.0f ? product : READ_B(target) / READ_A(i);
-    }
     WRITE_OUTPUT(i, value);
   }
 }
+// One independent scan per reduction row. The exclusive products never
+// divide by zero or use a rounded, low precision forward result.
+static __global__ void product_gradient(uint32_t* out, const uint32_t* a, const uint32_t* c,
+                             KernelParams p, int rows, int length, int inner) {
+  const int row = int(blockIdx.x * blockDim.x + threadIdx.x);
+  if (row < rows) {
+    const int base = (row / inner) * length * inner + row % inner;
+    product_math::gradient(reinterpret_cast<float*>(out), READ_C(row), base, length, inner, [&](int index) {
+      return READ_A(index);
+    });
+  }
+}
+
 void launch_reduce_grad_cuda(uint32_t* out, const uint32_t* a,
                              const uint32_t* b, const uint32_t* c,
                              const KernelParams& p) {
+  if (p.output_count() > 0 && p.attribute(kernal_attr::reduction::kGradientKind) == 4) {
+    const int axis = p.attribute(kernal_attr::reduction::kAxis);
+    const int length = axis < 0 ? p.output_count() : p.input_shape(KernelInput::A, axis);
+    const int inner = axis < 0 ? 1 : p.input_stride(KernelInput::A, axis);
+    const int rows = p.output_count() / length;
+    product_gradient<<<(unsigned(rows) + 255u) / 256u, 256, 0, current_cuda_stream()>>>(out, a, c, p, rows, length, inner);
+    return;
+  }
   if (p.output_count() > 0) {
     kernel_reduce_grad_cuda<<<(unsigned(p.output_count()) + 255u) / 256u,
                               256, 0, current_cuda_stream()>>>(out, a, b, c, p);

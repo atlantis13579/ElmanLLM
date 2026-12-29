@@ -483,15 +483,21 @@ TranslationCandidates TranslationTransformer::select_candidates(const Tensor& lo
             const float maximum = *std::max_element(data, data + config().vocabulary);
             require(std::isfinite(maximum), "translation logits are not finite");
             double sum = 0;
-            for (int i = 0; i < config().vocabulary; ++i) sum += std::exp(double(data[i] - maximum));
-            const double normalizer = double(maximum) + std::log(sum);
+            for (int i = 0; i < config().vocabulary; ++i) {
+                sum += std::exp(double(data[i]) - maximum);
+            }
+            require(std::isfinite(sum), "translation logits are not finite");
+            const double log_sum = std::log(sum);
             std::vector<int32_t> order(config().vocabulary);
             std::iota(order.begin(), order.end(), 0);
             std::partial_sort(order.begin(), order.begin() + count, order.end(),
-                              [&](int32_t left, int32_t right) { return data[left] > data[right]; });
+                              [data](int32_t left, int32_t right) {
+                                  return data[left] == data[right] ? left < right : data[left] > data[right];
+                              });
             for (int i = 0; i < count; ++i) {
+                require(std::isfinite(data[order[i]]), "translation candidate is not finite");
                 result.ids.push_back(order[i]);
-                result.log_probabilities.push_back(double(data[order[i]]) - normalizer);
+                result.log_probabilities.push_back((double(data[order[i]]) - maximum) - log_sum);
             }
         }
     }

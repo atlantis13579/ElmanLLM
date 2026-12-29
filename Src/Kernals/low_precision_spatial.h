@@ -1,5 +1,5 @@
 #pragma once
-#include "Core/Backend.h"
+#include "Core/backend.h"
 
 namespace elman {
 enum class LowPrecisionSpatial { None, Convolution, InputGradient, WeightGradient, MaximumPool, AveragePool, MaximumPoolGradient, AveragePoolGradient };

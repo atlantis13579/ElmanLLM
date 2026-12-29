@@ -1,4 +1,6 @@
 #include "Layers/BatchNorm2d.h"
+#include "Core/Graph.h"
+#include "Core/TensorDispatch.h"
 
 #include <cmath>
 #include <stdexcept>
@@ -27,22 +29,21 @@ Tensor BatchNorm2d::forward(const Tensor& input, uint32_t) {
                reshape(bias_, affine));
   }
   Tensor result = batch_norm(input, weight_, bias_, epsilon_);
-  Tensor rows = reshape(permute(input.detach(), {1, 0, 2, 3}), {channels_, -1});
+  graph::RecordingGuard no_grad;
+  Tensor rows = reshape(permute(cast(input.detach(), DType::Float32), {1, 0, 2, 3}), {channels_, -1});
   const int count = rows.shape()[1];
   if (count < 2) throw std::invalid_argument("BatchNorm2d needs at least two values per channel");
   Tensor average = mean(rows, 1);
   Tensor centered = sub(rows, unsqueeze(average, 1));
   Tensor variance = mean(mul(centered, centered), 1);
-  const auto current_mean = average.data(), current_var = variance.data();
-  auto updated_mean = running_mean_.data(), updated_var = running_var_.data();
-  for (int channel = 0; channel < channels_; ++channel) {
-    updated_mean[channel] = static_cast<float>((1 - momentum_) * updated_mean[channel] +
-                                               momentum_ * current_mean[channel]);
-    updated_var[channel] = static_cast<float>((1 - momentum_) * updated_var[channel] +
-                            momentum_ * current_var[channel] * count / (count - 1));
-  }
-  running_mean_.assign(updated_mean);
-  running_var_.assign(updated_var);
+  // Keep statistics on the device. Running variance uses Bessel's correction.
+  const Tensor next_mean = add(mul(running_mean_, 1 - momentum_), mul(average, momentum_));
+  const Tensor next_var = add(mul(running_var_, 1 - momentum_),
+                              mul(variance, momentum_ * count / (count - 1)));
+  dispatch_tensor_into("copy", running_mean_, {next_mean});
+  dispatch_tensor_into("copy", running_var_, {next_var});
+  ++running_mean_.node()->value->version;
+  ++running_var_.node()->value->version;
   return result;
 }
 

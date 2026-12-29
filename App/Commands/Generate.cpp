@@ -140,7 +140,7 @@ int generate_command(int argc, char** argv) {
         else if (key == "--temperature") { options.sampling.temperature = number(value); temperature_set = sampling_set = true; }
         else if (key == "--top-k") { options.sampling.top_k = integer(value); top_k_set = sampling_set = true; }
         else if (key == "--top-p") { options.sampling.top_p = number(value); top_p_set = sampling_set = true; }
-        else if (key == "--repetition-penalty") { options.sampling.repetition_penalty = number(value); penalty_set = sampling_set = true; }
+        else if (key == "--repetition-penalty") { options.sampling.repetition_penalty = number(value); penalty_set = true; }
         else if (key == "--seed") { options.seed = seed_number(value); sampling_set = true; }
         else throw std::invalid_argument("Unknown generation option: " + key);
     }
@@ -196,7 +196,9 @@ int generate_command(int argc, char** argv) {
             if (!temperature_set) options.sampling.temperature = config.number_or("temperature", 1);
             if (!top_k_set) options.sampling.top_k = config.int_or("top_k", 0);
             if (!top_p_set) options.sampling.top_p = config.number_or("top_p", 1);
-            if (!penalty_set) options.sampling.repetition_penalty = config.number_or("repetition_penalty", 1);
+        }
+        if (!penalty_set) {
+            options.sampling.repetition_penalty = config.number_or("repetition_penalty", 1);
         }
         if (config.contains("eos_token_id") && !config.at("eos_token_id").is_null()) {
             const Json& eos = config.at("eos_token_id");
@@ -204,7 +206,7 @@ int generate_command(int argc, char** argv) {
             else options.eos_ids.push_back(eos.integer());
         }
     } else if (tokenizer) options.eos_ids = tokenizer->stop_ids();
-    if (options.do_sample) validate_sampling(options.sampling);
+    validate_sampling(options.sampling);
     std::vector<std::vector<int32_t>> inputs;
     std::vector<std::vector<std::string>> request_stops;
     for (const Json& item : items) {
@@ -242,8 +244,10 @@ int generate_command(int argc, char** argv) {
     // Reject invalid or unaffordable requests before allocating model weights.
     for (const std::vector<int>& input : inputs) {
         int count = validate_generation_request(model_config, input, options);
-        DecoderMemoryPlan plan = plan_decoder_generation(model_config, backend, dtype, input.size(), size_t(count), options.do_sample, tiled_attention, packed_projections,
-            options.paged_cache, options.prefill_chunk_size, options.full_logits, load_plan.weight_workspace_bytes);
+        const bool adjust_scores = options.do_sample || options.sampling.repetition_penalty != 1;
+        DecoderMemoryPlan plan = plan_decoder_generation(model_config, backend, dtype, input.size(), size_t(count),
+            adjust_scores, tiled_attention, packed_projections, options.paged_cache,
+            options.prefill_chunk_size, options.full_logits, load_plan.weight_workspace_bytes);
         detail::add_graph_memory(plan, model_config, dtype, options, load_plan.weight_workspace_bytes);
         plan.host_additional_bytes = checked_memory_add(plan.host_additional_bytes,
             (backend == Backend::CUDA && options.asynchronous && options.pinned_staging ? host_staging_memory_bound() : 0));

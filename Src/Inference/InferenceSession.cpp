@@ -8,7 +8,7 @@
 
 #include "Core/Device.h"
 #include "Core/Graph.h"
-#include "IO/Checkpoint.h"
+#include "IO/checkpoint.h"
 #include "IO/Safetensors.h"
 #include "IO/TensorArchive.h"
 

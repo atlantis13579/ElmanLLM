@@ -1,11 +1,11 @@
 #pragma once
-#include "Core/Backend.h"
+#include "Core/backend.h"
 
 namespace elman {
 enum class Float64Pointwise {
     None, Cast, Add, Sub, Mul, Div, Pow, Maximum, Minimum, Eq, Ne, Gt, Ge, Lt, Le,
     LogicalAnd, LogicalOr, LogicalNot, Sqrt, Rsqrt, Exp, Log, Sin, Cos, Abs, Sign,
-    Relu, Silu, Gelu, LeakyRelu, Where, Fma, SiluMul, Rotary
+    Relu, Silu, Tanh, Gelu, LeakyRelu, Where, Fma, SiluMul, Rotary
 };
 inline int float64_pointwise_arity(Float64Pointwise op) {
     return op == Float64Pointwise::Where || op == Float64Pointwise::Fma || op == Float64Pointwise::Rotary ? 3 :
@@ -45,6 +45,7 @@ inline Float64Pointwise float64_pointwise_operation(const std::string& name, con
     ELMAN_FLOAT64_OP("exp", Exp);
     ELMAN_FLOAT64_OP("log", Log);
     ELMAN_FLOAT64_OP("sin", Sin);
+    ELMAN_FLOAT64_OP("tanh", Tanh);
     ELMAN_FLOAT64_OP("cos", Cos);
     ELMAN_FLOAT64_OP("abs", Abs);
     ELMAN_FLOAT64_OP("sign", Sign);

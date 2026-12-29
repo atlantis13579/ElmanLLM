@@ -91,6 +91,42 @@ void launch_affine_relu_cpu(uint32_t* out, const uint32_t* a, const uint32_t* b,
 void launch_affine_dequantize_cpu(uint32_t* out, const uint32_t* a, const uint32_t* b, const uint32_t* c, const KernelParams& p) {
     launch_affine_quantization_cpu(AffineQuantization::Dequantize, out, a, b, c, nullptr, p);
 }
+void launch_affine_gemv_cpu(uint32_t* out, const uint32_t* codes, const uint32_t* scales, const uint32_t* zeros,
+                            const uint32_t* x, const KernelParams& p) {
+    const int columns = p.input_shape(KernelInput::A, 1);
+    const int dtype = p.input_dtype(KernelInput::D);
+    const DType storage = DType(p.input_dtype(KernelInput::A));
+    const int group_size = p.attribute(0);
+    LocalFunction execute{[&](int64_t begin, int64_t end) {
+        for (int row = int(begin); row < end; ++row) {
+            float sum = 0;
+            for (int start = 0; start < columns; ) {
+                const int group = start / group_size;
+                const int si = quantization_parameter_index(KernelInput::B, row, group, p);
+                const int zi = quantization_parameter_index(KernelInput::C, row, group, p);
+                const int64_t zero = affine_zero(zeros, zi, p.input_dtype(KernelInput::C));
+                const double scale = AffineReader{}(scales, si, p.input_dtype(KernelInput::B));
+                const int stop = start + std::min(group_size, columns - start);
+                if (scale > 0 && std::isfinite(scale) && zero >= quantized_minimum(storage) && zero <= quantized_maximum(storage)) {
+                    for (int col = start; col < stop; ++col) {
+                        const int64_t value = quantized_code(codes, row * columns + col, storage) - zero;
+                        float w = p.input_dtype(KernelInput::B) == int(DType::Float64) ?
+                                  float(double(value) * scale) : float(value) * float(scale);
+                        if (dtype == int(DType::Float16)) {
+                            w = numeric::half_to_float(numeric::float_to_half(w));
+                        } else if (dtype == int(DType::BFloat16)) {
+                            w = numeric::bfloat_to_float(numeric::float_to_bfloat(w));
+                        }
+                        sum += cpu_read(x, col, dtype) * w;
+                    }
+                }
+                start = stop;
+            }
+            out[row] = cpu_bits(sum);
+        }
+    }};
+    parallel_for_cpu(p.output_count(), std::max(1, 65536 / columns), execute, 8);
+}
 void launch_affine_embedding_cpu(uint32_t* out, const uint32_t* a, const uint32_t* b, const uint32_t* c, const uint32_t* d, const KernelParams& p) {
     launch_affine_quantization_cpu(AffineQuantization::Embedding, out, a, b, c, d, p);
 }

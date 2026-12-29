@@ -7,7 +7,7 @@
 
 #include "Core/Device.h"
 #include "Models/ComponentLayers.h"
-#include "IO/Json.h"
+#include "IO/json.h"
 #include "Kernals/inference_ops.h"
 
 namespace elman {

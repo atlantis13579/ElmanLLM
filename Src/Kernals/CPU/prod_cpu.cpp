@@ -1,6 +1,8 @@
 #include "kernel.h"
 #include "Kernals/integer_reduction.h"
 
+#include "Kernals/product_math.h"
+
 namespace elman {
 void launch_prod_cpu(uint32_t* out, const uint32_t* a, const uint32_t* b,
                      const uint32_t* c, const KernelParams& p) {
@@ -25,11 +27,9 @@ void launch_prod_cpu(uint32_t* out, const uint32_t* a, const uint32_t* b,
       WRITE_INT_OUTPUT(i, int32_t(integer_value));
       continue;
     }
-    float value = 1.0f;
-    for (int j = 0; j < length; ++j) {
-      float x = READ_A(base + j * inner);
-      value = value * x;
-    }
+    const float value = inner == 1 && p.input_dtype(KernelInput::A) == int(DType::Float32)
+        ? product_math::reduce<float>(base, length, 1, [a](int index) { return cpu_float(a[index]); })
+        : product_math::reduce<float>(base, length, inner, [&](int index) { return READ_A(index); });
     WRITE_OUTPUT(i, value);
   }
 }

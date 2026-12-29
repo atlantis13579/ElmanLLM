@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <cmath>
-#include <map>
 #include <stdexcept>
 
 #include "Core/Device.h"
@@ -183,20 +182,8 @@ std::vector<Tensor> execute_operation(const std::string& type,
       }
       return {Tensor::from_int_data({length}, data, backend)};
     }
-    // Decoder blocks share one immutable mask per sequence length and device.
-    // Reusing it avoids rebuilding and uploading the same matrix for each block.
-    static thread_local std::map<std::pair<int, int>, std::map<int, Tensor>> masks;
-    const auto device_key = std::make_pair(int(backend), current_device(backend));
-    auto& device_masks = masks[device_key];
-    if (const auto found = device_masks.find(length); found != device_masks.end())
-      return {found->second};
-    std::vector<float> data(size_t(length) * length);
-    for (int i = 0; i < length; ++i) {
-      for (int j = i + 1; j < length; ++j) {
-        data[size_t(i) * length + j] = -1e9f;
-      }
-    }
-    return {device_masks.emplace(length, Tensor::from_data({1, 1, length, length}, data, backend)).first->second};
+    // A mask returned by a graph is mutable. Never retain its storage across calls.
+    return {mul(triu(Tensor::ones({1, 1, length, length}, backend), 1), -1e9f)};
   }
   if (type == "scaled_dot_product_attention") {
     return {scaled_dot_product_attention(x.at(0),x.at(1),x.at(2),x.size()>3?x[3]:Tensor{},

@@ -1,4 +1,5 @@
 #include "Fusion/Fusion.h"
+#include "Kernals/inference_ops.h"
 #include "Core/Graph.h"
 #include "Core/Execution.h"
 #include "Core/TensorDispatch.h"
@@ -221,6 +222,17 @@ void captured_graph() {
     x.assign(std::vector<float>(37,.25f)); graph.replay(); graph.synchronize();
     scope.finish(); near(std::vector<float>(37,2.5f),y.data(),"CUDA graph capture remains a separate execution mechanism",0,0);
 }
+void exact_gelu_tail() {
+    const Tensor x = Tensor::from_data({4097}, std::vector<float>(4097, -6.f), Backend::CUDA);
+    const uint64_t before = fusion::statistics().fused_commands;
+    fusion::Policy policy(options(true));
+    fusion::Scope scope;
+    const Tensor y = mul(exact_gelu(x), 2.);
+    scope.finish();
+    const float expected = float(-6. * std::erfc(6. / std::sqrt(2.)));
+    near(y.data(), std::vector<float>(4097, expected), "Fused exact GELU negative tail", 1e-13f, 1e-6f);
+    check(fusion::statistics().fused_commands >= before + 2, "Exact GELU fallback bypassed fusion");
+}
 void exceptional_values() {
     const float nan=std::numeric_limits<float>::quiet_NaN(),inf=std::numeric_limits<float>::infinity();
     auto x=Tensor::from_data({3,5},{0.f,-0.f,inf,-inf,nan, 1e-38f,-1e-38f,1e20f,-1e20f,1.f, -inf,-inf,-inf,-inf,-inf},Backend::CUDA);
@@ -320,6 +332,7 @@ int main(int argc,char** argv) {
         check(fusion::statistics().compiled==compiled,"Changing seed must reuse generated code");
         for(int width:{1,17,64,384,777,1025}) for(bool extreme:{false,true})
             compare(normalization(false,width,extreme),normalization(true,width,extreme),"Layer normalization "+std::to_string(width),1e-4f);
+        exact_gelu_tail();
         boundaries(); streams(); stream_lifetime(); captured_graph(); exceptional_values(); ordered_reductions(); analytic_gradient(); pointwise_tiles(); liveness(); vector_means();
         auto stats=fusion::statistics();
         check(stats.launches>0 && stats.verified>0 && stats.fused_commands>stats.launches,"Generated kernels actually execute and fuse dispatches");

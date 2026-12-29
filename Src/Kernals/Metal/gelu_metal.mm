@@ -8,6 +8,11 @@ Tensor lower_gelu(Graph m, const Operands& inputs, const KernelParams& p) {
   Tensor a = inputs[0];
   a = m.float_work(a);
   if (p.attribute(kernal_attr::gelu::kExact)) {
+    if (p.attribute(kernal_attr::gelu::kDerivative)) {
+      Tensor cdf = m.mul(m.number(.5), m.add(m.number(1), [m.g erfWithTensor:m.mul(a, m.number(.7071067811865475)) name:nil]));
+      Tensor density = m.mul(m.number(.3989422804014327), [m.g exponentWithTensor:m.mul(m.square(a), m.number(-.5)) name:nil]);
+      return m.add(cdf, m.mul(a, density));
+    }
     return m.mul(m.mul(a, m.number(.5)),
                  m.add(m.number(1), [m.g erfWithTensor:m.mul(a, m.number(.7071067811865475)) name:nil]));
   }

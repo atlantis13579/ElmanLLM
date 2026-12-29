@@ -1,3 +1,4 @@
+#include "Kernals/OperatorContracts.h"
 #include "Inference/GraphSession.h"
 #include "Core/LocalFunction.h"
 
@@ -12,9 +13,10 @@
 #include "Core/AllocationPool.h"
 #include "Core/Device.h"
 #include "Core/TensorDispatch.h"
-#include "IO/Json.h"
+#include "IO/json.h"
 #include "IO/TensorArchive.h"
 #include "Kernals/inference_ops.h"
+#include "Kernals/recurrent_ops.h"
 
 namespace elman {
 namespace {
@@ -424,6 +426,11 @@ struct OperationInfo { Operation run; size_t minimum, maximum; };
 
 const std::unordered_map<std::string, OperationInfo>& supported_operations() {
   static const std::unordered_map<std::string, OperationInfo> operations{
+#define ELMAN_POINTWISE(label, name) {#label, {unary<name>, 1, 1}},
+#define ELMAN_COMPOSITE(label, name) ELMAN_POINTWISE(label, name)
+#include "Kernals/UnaryOperations.inc"
+#undef ELMAN_COMPOSITE
+#undef ELMAN_POINTWISE
       {"Identity", {[](const Operands& x, const Json&) { return x[0]; }, 1, 1}},
       {"CumSum", {[](const Operands& x, const Json& p) { return cumsum(x[0], p.int_or("axis", -1)); }, 1, 1}},
       {"ArgSort", {[](const Operands& x, const Json& p) { return argsort(x[0], p.int_or("axis", -1), p.bool_or("descending", false)); }, 1, 1}},
@@ -431,13 +438,7 @@ const std::unordered_map<std::string, OperationInfo>& supported_operations() {
       {"Slice", {[](const Operands& x, const Json& p) { return slice(x[0], p.int_or("axis", 0), p.at("start").integer(), p.at("end").integer(), p.int_or("step", 1)); }, 1, 1}},
       {"ReduceSum", {[](const Operands& x, const Json& p) { return sum(x[0], p.int_or("axis", -1), p.bool_or("keepdims", false)); }, 1, 1}},
       {"ReduceMean", {[](const Operands& x, const Json& p) { return mean(x[0], p.int_or("axis", -1), p.bool_or("keepdims", false)); }, 1, 1}},
-      {"MeanAll", {unary<mean_all>, 1, 1}},
-      {"SumAll", {unary<sum_all>, 1, 1}},
       {"MSELoss", {binary<mse_loss>, 2, 2}},
-      {"Relu", {unary<relu>, 1, 1}}, {"Exp", {unary<exp>, 1, 1}}, {"Sqrt", {unary<sqrt>, 1, 1}},
-      {"Tanh", {unary<tanh>, 1, 1}}, {"Abs", {unary<abs>, 1, 1}},
-      {"Silu", {unary<silu>, 1, 1}}, {"Gelu", {unary<gelu>, 1, 1}}, {"ExactGelu", {unary<exact_gelu>, 1, 1}},
-      {"Log", {unary<log>, 1, 1}}, {"Rsqrt", {unary<rsqrt>, 1, 1}},
       {"Minimum", {binary<minimum>, 2, 2}}, {"Maximum", {binary<maximum>, 2, 2}},
       {"Square", {[](const Operands& x, const Json&) { return mul(x[0], x[0]); }, 1, 1}},
       {"Neg", {[](const Operands& x, const Json&) { return mul(x[0], -1); }, 1, 1}},
@@ -451,10 +452,6 @@ const std::unordered_map<std::string, OperationInfo>& supported_operations() {
       {"Gt", {binary<gt>, 2, 2}}, {"Ge", {binary<ge>, 2, 2}},
       {"Lt", {binary<lt>, 2, 2}}, {"Le", {binary<le>, 2, 2}},
       {"ScalarBinary", {scalar_binary, 1, 1}},
-      {"Sigmoid", {[](const Operands& x, const Json&) {
-          Tensor one = Tensor::ones({}, x[0].backend(), false, x[0].dtype());
-          return div(one, add(exp(mul(x[0], -1.0)), 1.0));
-        }, 1, 1}},
       {"Gemm", {gemm, 2, 3}}, {"Reshape", {graph_reshape, 1, 2}}, {"Flatten", {flatten, 1, 1}},
       {"FlattenRange", {[](const Operands& x, const Json& p) {
           const Shape& previous = x[0].shape();
@@ -636,6 +633,7 @@ struct Graph {
       for (size_t id : node.reads) operands.push_back(id == omitted ? Tensor{} : values[id]);
       try {
         values[node.output] = node.run(operands, node.attributes);
+        graph::check_gradient_path(operands, values[node.output]);
       } catch (const std::exception& error) {
         throw std::runtime_error("Graph node " + node.name + ": " + error.what());
       }
@@ -657,6 +655,10 @@ struct Graph {
 InferenceSession load_graph_session(const std::filesystem::path& path, Backend backend, int device) {
   DeviceScope owner(backend, device);
   const Json definition = Json::read(path);
+  if (definition.string_or("format", "") == "elman.graph.trace" ||
+      (definition.string_or("format", "") == "elman.graph" && definition.contains("output") && !definition.contains("outputs"))) {
+    throw std::invalid_argument("An autograd trace cannot be executed. Supply an inference graph with named inputs and outputs.");
+  }
   if (definition.at("format").string() != "elman.graph" || definition.at("version").integer() != 1)
     throw std::invalid_argument("Unsupported Elman graph format");
   const std::filesystem::path weights_file = std::filesystem::u8path(definition.string_or("initializers", ""));

@@ -3,7 +3,7 @@
 #include <stdexcept>
 #include <vector>
 
-#include "IO/Json.h"
+#include "IO/json.h"
 
 namespace elman::diffusion {
 

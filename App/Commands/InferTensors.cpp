@@ -9,9 +9,9 @@
 
 #include "Core/Device.h"
 #include "IO/Safetensors.h"
-#include "IO/Json.h"
+#include "IO/json.h"
 #include "IO/TensorArchive.h"
-#include "Models/Model.h"
+#include "Models/model.h"
 
 #include "Commands/Commands.h"
 

@@ -9,13 +9,13 @@
 #endif
 
 #include "Commands/Commands.h"
-#include "Core/Backend.h"
+#include "Core/backend.h"
 #include "Core/Device.h"
 #include "Commands/Diffusion.h"
 #include "Inference/ModelEvaluation.h"
 #include "Inference/InferenceSession.h"
 #include "Inference/LLM/Generation.h"
-#include "Training/Trainer.h"
+#include "Training/trainer.h"
 #include "Training/GraphTraining.h"
 #include "Text/Tokenizer.h"
 

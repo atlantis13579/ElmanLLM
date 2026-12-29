@@ -1,5 +1,5 @@
 #pragma once
-#include "Core/Backend.h"
+#include "Core/backend.h"
 
 namespace elman {
 // Matmul attributes select RHS transposition and folded FP32 batch arithmetic.

@@ -68,6 +68,37 @@ void launch_affine_relu_cuda(uint32_t* out, const uint32_t* a, const uint32_t* b
 void launch_affine_dequantize_cuda(uint32_t* out, const uint32_t* a, const uint32_t* b, const uint32_t* c, const KernelParams& p) {
     launch_affine_quantization_cuda(AffineQuantization::Dequantize, out, a, b, c, nullptr, p);
 }
+// One warp per output row. Unpack only the weights consumed by each lane.
+__global__ void affine_gemv(float* out, const uint32_t* codes, const uint32_t* scales, const uint32_t* zeros,
+                            const uint32_t* x, KernelParams p) {
+    const int row = int(blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32);
+    if (row >= p.output_count()) {
+        return;
+    }
+    const int lane = threadIdx.x % 32;
+    const int columns = p.input_shape(KernelInput::A, 1);
+    const int dtype = p.input_dtype(KernelInput::D);
+    float sum = 0;
+    for (int64_t col = lane; col < columns; col += 32) {
+        const float value = float(affine_decode_element(row * columns + int(col), AffineQuantization::Dequantize,
+                                                       codes, scales, zeros, nullptr, p, AffineReader{}));
+        const float weight = elman_cuda_decode(elman_cuda_encode(value, dtype), dtype);
+        sum += elman_cuda_decode(elman_cuda_load(x, int(col), dtype), dtype) * weight;
+    }
+    for (int delta = 16; delta; delta /= 2) {
+        sum += __shfl_down_sync(0xffffffffu, sum, delta);
+    }
+    if (lane == 0) {
+        out[row] = sum;
+    }
+}
+void launch_affine_gemv_cuda(uint32_t* out, const uint32_t* a, const uint32_t* b, const uint32_t* c,
+                             const uint32_t* d, const KernelParams& p) {
+    if (p.output_count()) {
+        const unsigned blocks = (unsigned(p.output_count()) + 7) / 8;
+        affine_gemv<<<blocks, 256, 0, current_cuda_stream()>>>(reinterpret_cast<float*>(out), a, b, c, d, p);
+    }
+}
 void launch_affine_embedding_cuda(uint32_t* out, const uint32_t* a, const uint32_t* b, const uint32_t* c, const uint32_t* d, const KernelParams& p) {
     launch_affine_quantization_cuda(AffineQuantization::Embedding, out, a, b, c, d, p);
 }

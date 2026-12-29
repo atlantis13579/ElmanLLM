@@ -1,5 +1,5 @@
 #pragma once
-#include "Core/Tensor.h"
+#include "Core/tensor.h"
 
 namespace elman {
 class Qwen2PagedGraph;

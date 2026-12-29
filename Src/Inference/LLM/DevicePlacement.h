@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Core/Device.h"
-#include "Core/Tensor.h"
+#include "Core/tensor.h"
 #include <map>
 #include <atomic>
 

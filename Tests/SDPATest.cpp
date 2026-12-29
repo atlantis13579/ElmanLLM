@@ -1,6 +1,7 @@
 #include "Core/Graph.h"
+#include "Core/Autocast.h"
 #include "Fusion/Fusion.h"
-#include "IO/Json.h"
+#include "IO/json.h"
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -55,7 +56,10 @@ void reference_fixtures(const std::string& path,Backend backend) {
     for(const auto& c:fixtures.at("cases").array()) {
         auto q=fixture_tensor(c.at("q"),backend,true),k=fixture_tensor(c.at("k"),backend,true),v=fixture_tensor(c.at("v"),backend,true);
         auto mask=fixture_tensor(c.at("mask"),backend,true);
-        auto y=scaled_dot_product_attention(q,k,v,mask,0,c.at("causal").boolean(),c.at("scale").number(),c.at("gqa").boolean());
+        // The attention composite must retain float accumulation even if
+        // surrounded by a mixed-precision matrix policy.
+        AutocastScope policy(DType::Float16);
+        Tensor y=scaled_dot_product_attention(q,k,v,mask,0,c.at("causal").boolean(),c.at("scale").number(),c.at("gqa").boolean());
         y.backward(fixture_tensor(c.at("dy"),backend,false));
         Result reference{numbers(c.at("y")),numbers(c.at("dq")),numbers(c.at("dk")),numbers(c.at("dv")),
             c.at("dm").is_null()?std::vector<float>{}:numbers(c.at("dm"))};

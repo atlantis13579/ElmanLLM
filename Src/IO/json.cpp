@@ -1,4 +1,4 @@
-#include "IO/Json.h"
+#include "IO/json.h"
 #include "Core/LocalFunction.h"
 
 #include <cmath>

@@ -8,7 +8,7 @@ void validate_affine_quantization(AffineQuantization operation, const BufferPtr&
                                   const std::vector<BufferPtr>& inputs, const KernelParams& p) {
     void (*const require)(bool, const char*) = [](bool valid, const char* message) { if (!valid) throw std::invalid_argument(message); };
     require(operation != AffineQuantization::None, "Invalid affine quantization operation");
-    const int arity = operation == AffineQuantization::Embedding ? 4 : 3;
+    const int arity = (operation == AffineQuantization::Embedding || operation == AffineQuantization::Gemv) ? 4 : 3;
     require(inputs.size() >= size_t(arity) && inputs.size() <= 4, "Invalid affine quantization operand count");
     for (int i = 0; i < 4; ++i) {
         if (i < arity) require(inputs[i] && inputs[i]->backend == output->backend, "Missing or mixed-backend quantization operand");
@@ -65,7 +65,11 @@ void validate_affine_quantization(AffineQuantization operation, const BufferPtr&
             require(p.input_shape(input, d) == 1 || p.input_shape(input, d) == lengths[d + 2 - parameter_rank],
                     "Affine quantization metadata does not broadcast to groups");
     }
-    if (operation == AffineQuantization::Embedding) {
+    if (operation == AffineQuantization::Gemv) {
+        require(rank == 2 && columns > 0 && inputs[3]->count == size_t(columns) &&
+                is_compute_float(inputs[3]->dtype) && output->dtype == DType::Float32 &&
+                p.output_rank() == 1 && p.output_shape(0) == rows, "Invalid affine GEMV geometry or dtype");
+    } else if (operation == AffineQuantization::Embedding) {
         require(rank == 2 && (inputs[3]->dtype == DType::Int32 || inputs[3]->dtype == DType::Int64),
                 "Quantized embedding requires a matrix and integer indices");
         const int index_rank = p.input_rank(KernelInput::D);

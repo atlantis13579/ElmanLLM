@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <vector>
 
-#include "Core/Backend.h"
+#include "Core/backend.h"
 #include "Core/Float16.h"
 #include "Core/LowPrecisionFloat.h"
 #include "Core/PackedInteger.h"

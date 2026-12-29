@@ -1,5 +1,5 @@
 #include "Commands/Commands.h"
-#include "Training/Trainer.h"
+#include "Training/trainer.h"
 #include "Distributed/ProcessGroup.h"
 #include "Runtime/RunContext.h"
 #include "Core/Device.h"
@@ -12,6 +12,11 @@ int train(const std::string& configuration, const RunOptions& options) {
   Configuration config(configuration, options, cuda_device);
   DeviceScope device(config.backend, config.backend == Backend::CUDA && cuda_device >= 0
                                          ? cuda_device : current_device(config.backend));
+  const Json& data_settings = config.json.at("data");
+  if (data_settings.string_or("format", "") == "character_text" &&
+      data_settings.string_or("split", "train") == "validation") {
+    throw std::invalid_argument("Training and validation must use disjoint text splits. Use split=train for training.");
+  }
   Dataset data(config);
   std::unique_ptr<Dataset> validation;
   if (config.json.at("data").string_or("format", "") == "character_text")

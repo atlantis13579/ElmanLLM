@@ -1,3 +1,4 @@
+#include "Kernals/gelu_params.h"
 #include "Fusion/IR.h"
 #include "Kernals/float64_random_math.h"
 #include "Kernals/low_precision_attention.h"
@@ -80,9 +81,13 @@ bool lower(Graph& g, const Command& c) {
         }
         result = g.reduce(c.operation == "sum" ? Op::Sum : c.operation == "mean" ? Op::Mean : Op::Maximum, input(0),order);
     } else if (c.operation == "gelu") {
+        if (p.attribute(kernal_attr::gelu::kDerivative)) {
+            return false;
+        }
         const int x = input(0);
         if (p.attribute(1)) {
-            result = mul(mul(constant(.5f), x), add(constant(1), g.unary(Op::Erf, mul(x, constant(.7071067811865475f)))));
+            const int cdf = mul(constant(.5f), g.unary(Op::Erfc, mul(x, constant(-.7071067811865475f))));
+            result = mul(x, cdf);
         } else {
             const int cube = mul(mul(mul(constant(.044715f), x), x), x);
             const int t = g.unary(Op::Tanh, mul(constant(.7978845608028654f), add(x, cube)));
@@ -101,6 +106,9 @@ bool lower(Graph& g, const Command& c) {
             result = div(exponential, g.reduce(Op::Sum, exponential));
         }
     } else if (c.operation == "dropout") {
+        if (p.attribute(11)) {
+            return false;
+        }
         const double probability = float64_random_parameter(p, 0);
         if (!(probability >= 0 && probability <= 1)) return false;
         result = input(0);

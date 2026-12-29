@@ -5,7 +5,7 @@
 
 #include <cstdint>
 
-#include "Core/Backend.h"
+#include "Core/backend.h"
 #include "Backends/CudaStream.h"
 #include "Kernals/attributes.h"
 #include "Kernals/tensor_axes.h"

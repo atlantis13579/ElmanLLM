@@ -6,7 +6,7 @@
 #include <utility>
 #include <vector>
 
-#include "Models/Model.h"
+#include "Models/model.h"
 #include "Runtime/RunOptions.h"
 #include "Training/DataLoader.h"
 

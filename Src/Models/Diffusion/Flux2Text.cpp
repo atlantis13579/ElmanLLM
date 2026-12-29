@@ -6,7 +6,7 @@
 #include <stdexcept>
 
 #include "Core/Device.h"
-#include "IO/Json.h"
+#include "IO/json.h"
 
 namespace elman::flux2 {
 TextEncoder::TextEncoder(const std::filesystem::path& directory, DType dtype) : weights_(directory), dtype_(dtype) {

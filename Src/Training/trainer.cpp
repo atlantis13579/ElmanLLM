@@ -1,4 +1,4 @@
-#include "Training/Trainer.h"
+#include "Training/trainer.h"
 #include "Fusion/Fusion.h"
 #include "Core/LocalFunction.h"
 
@@ -6,7 +6,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <iomanip>
+#include "Core/RandomStream.h"
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -20,7 +22,7 @@
 #include "Core/Device.h"
 #include "Core/Graph.h"
 #include "Distributed/ProcessGroup.h"
-#include "IO/Checkpoint.h"
+#include "IO/checkpoint.h"
 #include "Optimizer/Optimizer.h"
 #include "Training/DataLoader.h"
 #include "Training/LossScaler.h"
@@ -38,8 +40,36 @@ void require(bool condition, const std::string& message) {
     throw std::runtime_error(message);
   }
 }
+void broadcast_tensor(Tensor& value, ProcessGroup& group) {
+  std::vector<uint8_t> bytes = group.rank() == 0 ? value.raw_data() : std::vector<uint8_t>(value.nbytes());
+  group.broadcast(bytes.data(), bytes.size());
+  if (group.rank() != 0) {
+    value.assign_raw(bytes);
+  }
+}
+
+void synchronize_buffers(Model& model, ProcessGroup& group) {
+  if (group.size() > 1) {
+    for (Parameter& buffer : model.checkpoint_buffers()) {
+      broadcast_tensor(buffer.value, group);
+    }
+  }
+}
+
+void synchronize_parameters(Model& model, ProcessGroup& group) {
+  if (group.size() > 1) {
+    for (Parameter& parameter : model.parameters()) {
+      broadcast_tensor(parameter.value, group);
+    }
+    synchronize_buffers(model, group);
+  }
+}
+
 float evaluate(Model& model, const BatchDataset& data, const DataLoader& loader, uint32_t seed,
                const std::vector<size_t>& order, int batch_size, ProcessGroup& group) {
+  graph::RecordingGuard no_grad;
+  // All shards must evaluate the exact state exported by rank zero.
+  synchronize_buffers(model, group);
   double total = 0;
   const size_t begin = order.size() * size_t(group.rank()) / group.size();
   const size_t end = order.size() * size_t(group.rank() + 1) / group.size();
@@ -57,17 +87,6 @@ float evaluate(Model& model, const BatchDataset& data, const DataLoader& loader,
   return static_cast<float>(total / order.size());
 }
 
-void synchronize_parameters(Model& model, ProcessGroup& group) {
-  if (group.size() == 1) return;
-  LocalFunction broadcast{[&](Tensor& value) {
-    std::vector<uint8_t> bytes = group.rank() == 0 ? value.raw_data() : std::vector<uint8_t>(value.nbytes());
-    group.broadcast(bytes.data(), bytes.size());
-    if (group.rank() != 0) value.assign_raw(bytes);
-  }};
-  for (Parameter& parameter : model.parameters()) broadcast(parameter.value);
-  for (Parameter& buffer : model.checkpoint_buffers()) broadcast(buffer.value);
-}
-
 void synchronize_gradients(Model& model, ProcessGroup& group) {
   if (group.size() == 1) return;
   for (Parameter& parameter : model.parameters()) {
@@ -77,7 +96,9 @@ void synchronize_gradients(Model& model, ProcessGroup& group) {
     Tensor gradient = Tensor(value.node()->gradient).detach();
     std::vector<float> local = gradient.data();
     group.all_reduce_sum(local.data(), local.size());
-    gradient.assign(local);
+    // Add and view derivatives may share upstream storage across parameters.
+    DeviceScope owner(value.backend(), value.device());
+    value.node()->gradient = Tensor::from_data(value.shape(), local, value.backend()).node();
   }
 }
 
@@ -170,7 +191,21 @@ int train_model(Model& model, const BatchDataset& data, const TrainingRun& run, 
     resume_settings["decay_matrix_parameters_only"] = true;
   if (matmul_precision == "tf32") resume_settings["matmul_precision"] = matmul_precision;
   if (convolution_precision == "tf32") resume_settings["convolution_precision"] = convolution_precision;
+  const std::string legacy_configuration = Json(resume_settings).dump(0);
+  resume_settings["random_stream_version"] = 2;
+  if (validation) {
+    require(validation->size() > 0, "Validation requires at least one sample");
+    resume_settings["validation_dataset"] = validation->fingerprint();
+    resume_settings["eval_batches"] = eval_batches;
+    resume_settings["eval_every"] = eval_every;
+    require(run.best_checkpoint.empty() ||
+            std::filesystem::absolute(run.best_checkpoint).lexically_normal() !=
+                std::filesystem::absolute(checkpoint_path).lexically_normal(),
+            "Best and latest checkpoints require separate paths");
+  }
   const std::string resume_configuration = Json(std::move(resume_settings)).dump(0);
+  double best_validation = std::numeric_limits<double>::infinity();
+  uint64_t best_step = 0;
   if (group.size() > 1) {
     const std::string contract = resume_configuration + '\n' + optimizer.name() + '\n' +
                                  run.definition.dump(0) + '\n' + std::to_string(steps) + '\n' +
@@ -192,8 +227,27 @@ int train_model(Model& model, const BatchDataset& data, const TrainingRun& run, 
     if (restored.configuration.empty() && primary) {
       std::cerr << "Legacy checkpoint restored without dataset progress\n";
     } else if (!restored.configuration.empty()) {
-      require(restored.configuration == resume_configuration,
-              "Resume dataset or training settings differ from checkpoint");
+      const Json metadata = Json::parse(restored.configuration);
+      if (metadata.contains("settings")) {
+        require(metadata.at("settings").string() == resume_configuration,
+                "Resume dataset or training settings differ from checkpoint");
+        if (validation && metadata.contains("best_validation")) {
+          best_validation = metadata.at("best_validation").number();
+          // A better file may come from a later step than the resumed snapshot.
+          const std::string& step_text = metadata.at("best_step").string();
+          require(!step_text.empty() && step_text.find_first_not_of("0123456789") == std::string::npos,
+                  "Invalid checkpoint validation step");
+          best_step = std::stoull(step_text);
+          require(std::isfinite(best_validation) && best_step <= uint64_t(std::numeric_limits<int64_t>::max()),
+                  "Invalid checkpoint validation history");
+        }
+      } else {
+        require(restored.configuration == legacy_configuration,
+                "Resume dataset or training settings differ from checkpoint");
+        if (primary) {
+          std::cerr << "Legacy checkpoint resumed with random stream version 2\n";
+        }
+      }
       sampler.restore(std::move(restored.sampler));
       scaler.restore(restored.loss_scale);
     }
@@ -207,7 +261,12 @@ int train_model(Model& model, const BatchDataset& data, const TrainingRun& run, 
   require(attempted_steps <= uint64_t(std::numeric_limits<int64_t>::max()) - uint64_t(steps),
           "Training step exceeds the checkpoint range");
   LocalFunction save_to{[&](const std::string& destination) {
-    TrainingProgress progress{sampler.state(), resume_configuration};
+    Json::Object metadata{{"settings", resume_configuration}};
+    if (validation && std::isfinite(best_validation)) {
+      metadata["best_validation"] = best_validation;
+      metadata["best_step"] = std::to_string(best_step);
+    }
+    TrainingProgress progress{sampler.state(), Json(std::move(metadata)).dump(0)};
     progress.attempted_steps = attempted_steps;
     progress.loss_scale = scaler.state();
     save_checkpoint(destination, model, run.definition, optimizer.state(), &progress);
@@ -230,8 +289,56 @@ int train_model(Model& model, const BatchDataset& data, const TrainingRun& run, 
     DataLoader held_out(*validation, run.backend);
     return evaluate(model, *validation, held_out, run.seed, validation_order, batch_size, group);
   }};
-  double best_validation = std::numeric_limits<double>::infinity();
+  // A legacy checkpoint may not describe the best model, and a user can
+  // explicitly resume an older snapshot. Preserve any better file on disk.
+  bool best_saved = false;
+  if (validation && !run.resume.empty()) {
+    // Only rank zero owns the destination. All ranks must participate
+    // in the same broadcast even when workers have no local best path.
+    uint64_t exists = primary && !run.best_checkpoint.empty() && std::filesystem::exists(run.best_checkpoint);
+    if (group.size() > 1) {
+      group.broadcast(&exists, sizeof(exists));
+    }
+    if (exists) {
+      uint64_t previous_step = 0;
+      if (primary) {
+        TrainingState previous;
+        load_checkpoint(run.best_checkpoint, model, run.definition, &previous);
+        previous_step = previous.step;
+      }
+      synchronize_parameters(model, group);
+      const double previous_loss = validation_loss();
+      if (primary) {
+        if (previous_loss <= best_validation) {
+          best_validation = previous_loss;
+          best_step = previous_step;
+          best_saved = true;
+        }
+        load_checkpoint(run.resume, model, run.definition);
+      }
+      synchronize_parameters(model, group);
+    }
+  }
   const double initial_validation = validation ? validation_loss() : 0;
+  LocalFunction consider_best{[&](double value) {
+    if (!primary) {
+      return;
+    }
+    if (value < best_validation) {
+      best_validation = value;
+      best_step = optimizer.state().step;
+      best_saved = false;
+    }
+    // A resumed best snapshot can recreate a missing destination.
+    if (!best_saved && !run.best_checkpoint.empty() && value == best_validation) {
+      best_step = optimizer.state().step;
+      save_to(run.best_checkpoint);
+      best_saved = true;
+    }
+  }};
+  if (validation) {
+    consider_best(initial_validation);
+  }
   Json::Array validation_history;
   uint64_t dispatches_before = backend_dispatch_count(run.backend);
   float initial_loss = evaluate(model, data, loader, run.seed, order, batch_size, group);
@@ -269,9 +376,7 @@ int train_model(Model& model, const BatchDataset& data, const TrainingRun& run, 
       if (profile_steps) load_dispatches += backend_dispatch_count(run.backend) - load_before;
       const uint64_t forward_before = profile_steps ? backend_dispatch_count(run.backend) : 0;
       const auto forward_started = Clock::now();
-      const uint32_t seed = run.seed + static_cast<uint32_t>(attempted_steps) * 31u +
-                            static_cast<uint32_t>(micro) * 0x9e3779b9u +
-                            static_cast<uint32_t>(group.rank()) * 0x85ebca6bu;
+      const uint32_t seed = training_seed(run.seed, attempted_steps, uint32_t(micro), uint32_t(group.rank()));
       Tensor loss;
       {
         AutocastScope autocast(precision);
@@ -335,15 +440,12 @@ int train_model(Model& model, const BatchDataset& data, const TrainingRun& run, 
     const uint64_t optimizer_dispatches = profile_steps ? backend_dispatch_count(run.backend) - optimizer_before : 0;
     ++attempted_steps;
     scaler.update(overflow == 0);
-    if (validation && eval_every && ((step + 1) % eval_every == 0 || step + 1 == steps)) {
+    if (validation && eval_every && (attempted_steps % eval_every == 0 || step + 1 == steps)) {
       const double value = validation_loss();
       if (primary) {
         validation_history.emplace_back(Json::Object{{"step", double(optimizer.state().step)}, {"loss", value}});
         std::cout << "validation step=" << optimizer.state().step << " loss=" << value << std::endl;
-        if (value < best_validation) {
-          best_validation = value;
-          if (!run.best_checkpoint.empty()) save_to(run.best_checkpoint);
-        }
+        consider_best(value);
       }
     }
     if (!primary) continue;
@@ -381,10 +483,12 @@ int train_model(Model& model, const BatchDataset& data, const TrainingRun& run, 
   }
   float final_loss = evaluate(model, data, loader, run.seed, order, batch_size, group);
   const double final_validation = validation ? validation_loss() : 0;
-  if (!primary) return 0;
-  if (validation && final_validation < best_validation) {
-    best_validation = final_validation;
-    if (!run.best_checkpoint.empty()) save_to(run.best_checkpoint);
+  if (!primary) {
+    group.barrier();
+    return 0;
+  }
+  if (validation) {
+    consider_best(final_validation);
   }
   std::cout << "saving_checkpoint=" << checkpoint_path << std::endl;
   save_to(checkpoint_path);
@@ -401,7 +505,14 @@ int train_model(Model& model, const BatchDataset& data, const TrainingRun& run, 
       {"steps", static_cast<double>(optimizer.state().step)},
       {"attempted_steps", static_cast<double>(attempted_steps)}, {"skipped_steps", static_cast<double>(skipped_steps)},
       {"precision", dtype_name(precision)},
+      {"requested_matmul_precision", matmul_precision},
+#ifdef ELMAN_HAS_CUBLAS
       {"matmul_precision", matmul_precision},
+      {"cuda_gemm", run.backend == Backend::CUDA ? "cublas" : "none"},
+#else
+      {"matmul_precision", "fp32"},
+      {"cuda_gemm", run.backend == Backend::CUDA ? "native" : "none"},
+#endif
       {"convolution_precision", convolution_precision},
       {"kernal_fusion", fusion::enabled()},
       {"cuda_fusion", run.backend == Backend::CUDA && fusion::enabled()},
@@ -429,12 +540,14 @@ int train_model(Model& model, const BatchDataset& data, const TrainingRun& run, 
     report["initial_validation_loss"] = initial_validation;
     report["final_validation_loss"] = final_validation;
     report["best_validation_loss"] = best_validation;
+    report["best_validation_step"] = double(best_step);
     report["validation_history"] = std::move(validation_history);
     report["validation_samples"] = double(validation_order.size());
     report["best_checkpoint"] = run.best_checkpoint;
     metrics = Json(std::move(report));
   }
   metrics.write(run.metrics);
+  group.barrier();
   std::cout << "final_eval_loss=" << final_loss
             << " backend_dispatches=" << dispatches
             << " checkpoint=" << checkpoint_path << '\n';

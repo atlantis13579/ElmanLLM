@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Core/Tensor.h"
+#include "Core/tensor.h"
 #include <cstdint>
 #include <limits>
 #include <mutex>

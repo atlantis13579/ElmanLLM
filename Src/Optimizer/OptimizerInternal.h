@@ -2,7 +2,7 @@
 
 #include <cstddef>
 #include <vector>
-#include "Core/Tensor.h"
+#include "Core/tensor.h"
 #include "Kernals/float_optimizer_math.h"
 
 namespace elman::optimizer_internal {

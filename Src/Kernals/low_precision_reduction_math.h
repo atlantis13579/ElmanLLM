@@ -1,6 +1,7 @@
 #pragma once
 #include "Kernals/low_precision_reduction.h"
 #include "Kernals/low_precision_pointwise_math.h"
+#include "Kernals/product_math.h"
 #include <cmath>
 
 #ifdef __CUDACC__
@@ -22,12 +23,16 @@ ELMAN_LOW_REDUCTION_HD inline float low_precision_reduce_row(LowPrecisionReducti
                                                      int base, int length, int inner, DType dtype) {
     if (op == LowPrecisionReduction::Amax) op = LowPrecisionReduction::Maximum;
     if (op == LowPrecisionReduction::Amin) op = LowPrecisionReduction::Minimum;
-    float value = op == LowPrecisionReduction::Product ? 1. : op == LowPrecisionReduction::Maximum ? -INFINITY :
+    if (op == LowPrecisionReduction::Product) {
+        return product_math::reduce<float>(base, length, inner, [&](int index) {
+            return low_precision_value(input, index, dtype);
+        });
+    }
+    float value = op == LowPrecisionReduction::Maximum ? -INFINITY :
         op == LowPrecisionReduction::Minimum ? INFINITY : 0.;
     for (int j = 0; j < length; ++j) {
         const float x = low_precision_value(input, base + j * inner, dtype);
-        if (op == LowPrecisionReduction::Product) value *= x;
-        else if (op == LowPrecisionReduction::Maximum || op == LowPrecisionReduction::Minimum) {
+        if (op == LowPrecisionReduction::Maximum || op == LowPrecisionReduction::Minimum) {
             // Select through integer representations so host min/max instructions
             // cannot replace the first operand's zero sign on equal values.
             const bool retain = value != value || (op == LowPrecisionReduction::Maximum ? value >= x : value <= x);
@@ -63,18 +68,15 @@ ELMAN_LOW_REDUCTION_HD inline float low_precision_reduce_gradient(int i, const u
         return 0.;
     }
     if (kind == 4) {
-        // The reference switches the entire tensor to exclusive products when
-        // any input is zero, including rows containing NaNs or infinities.
-        int count = 1;
-        for (int d = 0; d < p.input_rank(KernelInput::A); ++d) count *= p.input_shape(KernelInput::A, d);
-        bool zero = false;
-        for (int j = 0; j < count && !zero; ++j) zero = low_precision_value(input, j, dtype) == 0.;
-        if (!zero) return (value * low_precision_reduce_row(LowPrecisionReduction::Product, input, base, length, inner, dtype)) / low_precision_value(input, i, dtype);
-        const int position = (i - base) / inner;
-        float left = 1., right = 1.;
-        for (int j = 0; j < position; ++j) left *= low_precision_value(input, base + j * inner, dtype);
-        for (int j = length - 1; j > position; --j) right *= low_precision_value(input, base + j * inner, dtype);
-        return value * (left * right);
+        product_math::ScaledProduct product;
+        product.multiply(value);
+        for (int j = 0; j < length; ++j) {
+            const int index = base + j * inner;
+            if (index != i) {
+                product.multiply(low_precision_value(input, index, dtype));
+            }
+        }
+        return float(product.excluding(1.));
     }
     return value;
 }

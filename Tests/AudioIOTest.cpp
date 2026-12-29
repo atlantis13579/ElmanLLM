@@ -1,4 +1,4 @@
-#include "IO/Json.h"
+#include "IO/json.h"
 #include "IO/Wave.h"
 #include "Text/Unicode.h"
 #include "Text/WhisperTokenizer.h"

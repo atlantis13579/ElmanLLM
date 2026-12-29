@@ -3,33 +3,33 @@
 namespace elman {
 void launch_scatter_cpu(uint32_t* out, const uint32_t* a, const uint32_t* b,
                         const uint32_t* c, const KernelParams& p) {
-  for (int i = 0; i < p.output_count(); ++i) {
-    float value = READ_A(i);
-    int integer_value = kernel_integer(p.output_dtype()) ? READ_INT_A(i) : 0;
-    int count = input_count(KernelInput::C, p);
-    for (int j = 0; j < count; ++j) {
-      int flat = j;
-      int target = 0;
-      int selected = READ_INT_B(j);
-      for (int axis = p.output_rank() - 1; axis >= 0; --axis) {
-        int coordinate = flat % p.input_shape(KernelInput::C, axis);
-        flat /= p.input_shape(KernelInput::C, axis);
-        if (axis == p.attribute(kernal_attr::indexing::kAxis)) {
-          coordinate = selected;
-        }
-        target += coordinate * p.input_stride(KernelInput::A, axis);
-      }
-      if (target == i && selected >= 0 &&
-          selected <
-              p.output_shape(p.attribute(kernal_attr::indexing::kAxis))) {
-        value = READ_C(j);
-        if (kernel_integer(p.output_dtype())) integer_value = READ_INT_C(j);
-      }
+  if (out != a) {
+    for (int i = 0; i < p.output_count(); ++i) {
+      COPY_INPUT_A(i, i);
     }
-    if (!kernel_integer(p.output_dtype())) {
-      WRITE_OUTPUT(i, value);
+  }
+  // Apply updates in source order. Repeated destinations keep the last
+  // value without scanning the entire source for every output element.
+  const int axis = p.attribute(kernal_attr::indexing::kAxis);
+  const int count = input_count(KernelInput::C, p);
+  for (int j = 0; j < count; ++j) {
+    const int selected = READ_INT_B(j);
+    if (selected < 0 || selected >= p.output_shape(axis)) {
+      continue;
+    }
+    int flat = j, target = 0;
+    for (int d = p.output_rank() - 1; d >= 0; --d) {
+      const int size = p.input_shape(KernelInput::C, d);
+      const int coordinate = d == axis ? selected : flat % size;
+      flat /= size;
+      target += coordinate * p.input_stride(KernelInput::A, d);
+    }
+    if (p.input_dtype(KernelInput::C) == p.output_dtype()) {
+      COPY_TYPED_ELEMENT(out, c, target, j, p.output_dtype());
+    } else if (kernel_integer(p.output_dtype())) {
+      WRITE_INT_OUTPUT(target, READ_INT_C(j));
     } else {
-      WRITE_INT_OUTPUT(i, integer_value);
+      WRITE_OUTPUT(target, READ_C(j));
     }
   }
 }

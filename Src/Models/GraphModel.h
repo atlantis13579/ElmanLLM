@@ -1,6 +1,6 @@
 #pragma once
 #include "Layers/GraphModule.h"
-#include "Models/Model.h"
+#include "Models/model.h"
 
 namespace elman {
 class GraphModel final : public Model {

@@ -1,5 +1,5 @@
 #pragma once
-#include "Core/Backend.h"
+#include "Core/backend.h"
 #include <string>
 #include <vector>
 
@@ -8,7 +8,7 @@ using Dimensions = std::vector<int>;
 enum class Op {
     Input, Constant, Parameter, Add, Subtract, Multiply, Divide, Power, Fma,
     Exp, Tanh, Erf, Sqrt, Rsqrt, Negate, GreaterEqual, Select, Uniform,
-    Sum, Dot, Maximum, Mean, MomentsMean, MomentsVariance
+    Sum, Dot, Maximum, Mean, MomentsMean, MomentsVariance, Erfc
 };
 enum class ReductionOrder { Warp32, Sequential, Block128, Vector4Warp32 };
 struct Value {

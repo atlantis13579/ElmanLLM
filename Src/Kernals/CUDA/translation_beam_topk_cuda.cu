@@ -1,4 +1,5 @@
 #include "kernel.cuh"
+#include "row_reduce.cuh"
 
 #include <climits>
 #include <stdexcept>
@@ -30,13 +31,7 @@ __global__ void beam_topk(float* output, const float* logits, int vocabulary, in
   const float* row = logits + size_t(blockIdx.x) * vocabulary;
   float maximum = -INFINITY;
   for (int i = thread; i < vocabulary; i += kThreads) maximum = fmaxf(maximum, row[i]);
-  reductions[thread] = maximum;
-  __syncthreads();
-  for (int stride = kThreads / 2; stride; stride /= 2) {
-    if (thread < stride) reductions[thread] = fmaxf(reductions[thread], reductions[thread + stride]);
-    __syncthreads();
-  }
-  maximum = reductions[0];
+  maximum = row_reduce<true>(maximum, reductions);
   float* values = local_values + thread * kMaximumChoices;
   int* ids = local_ids + thread * kMaximumChoices;
   for (int i = 0; i < count; ++i) {
@@ -49,12 +44,7 @@ __global__ void beam_topk(float* output, const float* logits, int vocabulary, in
     sum += expf(value - maximum);
     insert_candidate(value, i, values, ids, count);
   }
-  reductions[thread] = sum;
-  __syncthreads();
-  for (int stride = kThreads / 2; stride; stride /= 2) {
-    if (thread < stride) reductions[thread] += reductions[thread + stride];
-    __syncthreads();
-  }
+  sum = row_reduce<false>(sum, reductions);
   if (thread == 0) {
     float best[kMaximumChoices];
     int best_ids[kMaximumChoices];
@@ -66,10 +56,10 @@ __global__ void beam_topk(float* output, const float* logits, int vocabulary, in
       for (int j = 0; j < count; ++j)
         insert_candidate(local_values[i * kMaximumChoices + j], local_ids[i * kMaximumChoices + j],
                          best, best_ids, count);
-    const float normalizer = maximum + logf(reductions[0]);
+    const float log_sum = logf(sum);
     for (int i = 0; i < count; ++i) {
       const size_t offset = (size_t(blockIdx.x) * count + i) * 2;
-      output[offset] = best[i] - normalizer;
+      output[offset] = (best[i] - maximum) - log_sum;
       output[offset + 1] = float(best_ids[i]);
     }
   }
@@ -89,7 +79,9 @@ void launch_translation_beam_topk_cuda(uint32_t* out, const uint32_t* a, const u
   beam_topk<<<p.output_shape(0), kThreads, 0, current_cuda_stream()>>>(
       reinterpret_cast<float*>(out), reinterpret_cast<const float*>(a),
       p.input_shape(KernelInput::A, 1), count);
-  const auto error = cudaGetLastError();
-  if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+  const cudaError_t error = cudaGetLastError();
+  if (error != cudaSuccess) {
+    throw std::runtime_error(cudaGetErrorString(error));
+  }
 }
 } // namespace elman

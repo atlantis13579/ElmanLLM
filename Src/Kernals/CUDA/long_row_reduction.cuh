@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernel.cuh"
+#include "Kernals/product_math.h"
 
 namespace elman {
 enum class RowReduction { Sum, Product, Minimum, Maximum };
@@ -25,10 +26,13 @@ __global__ void reduce_contiguous_rows(uint32_t* out, const uint32_t* a, int len
 
   float value = sum ? 0.f : product ? 1.f : minimum ? EL_INF : -EL_INF;
   [[maybe_unused]] int position = -1;
+  [[maybe_unused]] bool rescale = false;
   for (int i = threadIdx.x; i < length; i += threads) {
     const float x = READ_A(base + i);
     if constexpr (sum) value += x;
-    else if constexpr (product) value *= x;
+    else if constexpr (product) {
+      rescale |= !product_math::multiply(value, x);
+    }
     else if (choose_row_extremum<operation>(value, position, x, i)) { value = x; position = i; }
   }
   values[threadIdx.x] = value;
@@ -38,7 +42,9 @@ __global__ void reduce_contiguous_rows(uint32_t* out, const uint32_t* a, int len
     if (threadIdx.x < step) {
       const float other = values[threadIdx.x + step];
       if constexpr (sum) value += other;
-      else if constexpr (product) value *= other;
+      else if constexpr (product) {
+        rescale |= !product_math::multiply(value, other);
+      }
       else {
         const int other_position = positions[threadIdx.x + step];
         if (choose_row_extremum<operation>(value, position, other, other_position)) { value = other; position = other_position; }
@@ -48,7 +54,16 @@ __global__ void reduce_contiguous_rows(uint32_t* out, const uint32_t* a, int len
     }
     __syncthreads();
   }
-  if (threadIdx.x == 0) WRITE_OUTPUT(int(blockIdx.x), value);
+  if constexpr (product) {
+    if (__syncthreads_or(rescale) && threadIdx.x == 0) {
+      value = product_math::reduce<float>(base, length, 1, [&](int index) {
+        return READ_A(index);
+      });
+    }
+  }
+  if (threadIdx.x == 0) {
+    WRITE_OUTPUT(int(blockIdx.x), value);
+  }
 }
 
 template <RowReduction operation>

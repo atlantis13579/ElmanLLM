@@ -1,5 +1,5 @@
 #pragma once
-#include "Core/Backend.h"
+#include "Core/backend.h"
 #include "Kernals/index_copy_params.h"
 
 #ifdef __CUDACC__

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Core/Backend.h"
+#include "Core/backend.h"
 
 namespace elman {
 // Returns the first maximum, or -1 if any Float32 logit is nonfinite.

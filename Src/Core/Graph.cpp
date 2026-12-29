@@ -1,4 +1,6 @@
 #include "Core/Graph.h"
+#include "Core/LowPrecisionFloat.h"
+#include "Kernals/OperatorContracts.h"
 
 #include <sstream>
 #include <stdexcept>
@@ -53,26 +55,54 @@ Tensor tracked(Tensor output, const std::vector<Tensor>& parents,
   return output;
 }
 
-std::vector<std::shared_ptr<TensorNode>> topological_order(
-    const Tensor& output) {
+void check_gradient_path(const std::vector<Tensor>& inputs, const Tensor& output) {
+  if (!recording || !output.defined() || output.requires_grad() ||
+      !(is_differentiable_float(output.dtype()) || is_complex(output.dtype()))) {
+    return;
+  }
+  for (const Tensor& input : inputs) {
+    if (input.requires_grad()) {
+      throw std::invalid_argument("Differentiable graph operation is missing its backward implementation");
+    }
+  }
+}
+
+static std::vector<std::shared_ptr<TensorNode>> traverse(const Tensor& output, bool validate) {
+  struct Frame {
+    std::shared_ptr<TensorNode> node;
+    size_t next = 0;
+  };
   std::vector<std::shared_ptr<TensorNode>> topology;
   std::unordered_set<TensorNode*> seen;
-  std::function<void(const std::shared_ptr<TensorNode>&)> visit =
-      [&](const std::shared_ptr<TensorNode>& node) {
-        if (!seen.insert(node.get()).second) {
-          return;
-        }
-        require(!node->backward || node->saved_version == node->value->version,
-                "A graph output was modified before backward");
-        for (size_t i = 0; i < node->parents.size(); ++i) {
-          require(node->versions[i] == node->parents[i]->value->version,
-                  "A graph input was modified before backward");
-          visit(node->parents[i]);
-        }
-        topology.push_back(node);
-      };
-  visit(output.node());
+  std::vector<Frame> stack{{output.node()}};
+  seen.insert(output.node().get());
+  while (!stack.empty()) {
+    Frame& frame = stack.back();
+    const std::shared_ptr<TensorNode>& node = frame.node;
+    if (validate && !frame.next) {
+      require(!node->backward || node->saved_version == node->value->version,
+              "A graph output was modified before backward");
+    }
+    if (frame.next == node->parents.size()) {
+      topology.push_back(node);
+      stack.pop_back();
+      continue;
+    }
+    const size_t i = frame.next++;
+    const std::shared_ptr<TensorNode>& parent = node->parents[i];
+    if (validate) {
+      require(node->versions[i] == parent->value->version,
+              "A graph input was modified before backward");
+    }
+    if (seen.insert(parent.get()).second) {
+      stack.push_back({parent});
+    }
+  }
   return topology;
+}
+
+std::vector<std::shared_ptr<TensorNode>> topological_order(const Tensor& output) {
+  return traverse(output, true);
 }
 
 }  // namespace graph
@@ -80,22 +110,13 @@ std::vector<std::shared_ptr<TensorNode>> topological_order(
 std::string Tensor::graph_json() const {
   require(defined(), "Undefined tensor");
   std::unordered_map<TensorNode*, size_t> ids;
-  std::vector<std::shared_ptr<TensorNode>> nodes;
-  std::function<void(const std::shared_ptr<TensorNode>&)> visit =
-      [&](const std::shared_ptr<TensorNode>& node) {
-        if (ids.count(node.get())) {
-          return;
-        }
-        for (const std::shared_ptr<TensorNode>& parent : node->parents) {
-          visit(parent);
-        }
-        ids[node.get()] = nodes.size();
-        nodes.push_back(node);
-      };
-  visit(node_);
+  const std::vector<std::shared_ptr<TensorNode>> nodes = graph::traverse(*this, false);
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    ids[nodes[i].get()] = i;
+  }
 
   std::ostringstream stream;
-  stream << "{\"format\":\"elman.graph\",\"version\":1,\"nodes\":[";
+  stream << "{\"format\":\"elman.graph.trace\",\"version\":1,\"nodes\":[";
   for (size_t i = 0; i < nodes.size(); ++i) {
     const std::shared_ptr<TensorNode>& node = nodes[i];
     if (i) {

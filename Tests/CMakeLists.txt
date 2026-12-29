@@ -177,6 +177,38 @@ add_test(NAME text_stream COMMAND elman_text_stream_tests)
 add_test(NAME tokenizer COMMAND elman_tokenizer_tests)
 add_test(NAME model_io COMMAND elman_model_io_tests)
 
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME source_path_case COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/CheckIncludeCase.py" "${PROJECT_SOURCE_DIR}")
+endif()
+
+add_elman_test_target(elman_numerical_regressions NumericalRegressionTest.cpp)
+add_elman_test_target(elman_training_state TrainingStateTest.cpp)
+foreach(backend IN LISTS cpu_cuda_test_backends)
+    add_test(NAME numerical_regressions_${backend} COMMAND elman_numerical_regressions ${backend}
+        "${elman_test_output}/Numerical/${backend}")
+    set_tests_properties(numerical_regressions_${backend} PROPERTIES FIXTURES_SETUP tiny_decoder_${backend})
+    add_test(NAME greedy_penalty_${backend} COMMAND ${CMAKE_COMMAND}
+        "-DELMAN=$<TARGET_FILE:elman>" "-DDIR=${elman_test_output}/Numerical/${backend}" "-DBACKEND=${backend}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/GreedyPenalty.cmake")
+    set_tests_properties(greedy_penalty_${backend} PROPERTIES FIXTURES_REQUIRED tiny_decoder_${backend}
+        RUN_SERIAL TRUE TIMEOUT 90 LABELS "regression;llm;sampling")
+    add_test(NAME validation_split_${backend} COMMAND ${CMAKE_COMMAND}
+        "-DELMAN=$<TARGET_FILE:elman>" "-DDIR=${elman_test_output}/DataSplit/${backend}" "-DBACKEND=${backend}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/RejectValidationSplit.cmake")
+    set_tests_properties(numerical_regressions_${backend} validation_split_${backend}
+        PROPERTIES LABELS "regression;training" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 180)
+    add_test(NAME training_state_${backend} COMMAND elman_training_state ${backend}
+        "${elman_test_output}/TrainingState/${backend}/single")
+    string(RANDOM LENGTH 4 ALPHABET 0123456789 elman_test_port)
+    add_test(NAME training_distributed_${backend} COMMAND elman_launch_distributed
+        --processes 2 --master-port "4${elman_test_port}" --timeout 60 --
+        $<TARGET_FILE:elman_training_state> ${backend} "${elman_test_output}/TrainingState/${backend}/distributed")
+    set_tests_properties(training_state_${backend} training_distributed_${backend}
+        PROPERTIES LABELS "regression;training;distributed" RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 120)
+endforeach()
+
 # Keep backend selection consistent across kernal and infrastructure suites.
 get_property(elman_registered_tests DIRECTORY PROPERTY TESTS)
 foreach(test_name IN LISTS elman_registered_tests)

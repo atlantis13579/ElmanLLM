@@ -2,7 +2,7 @@
 #include "Backends/AttentionGemm.h"
 #include "Backends/CudaStream.h"
 #include "Core/Execution.h"
-#include "Core/Tensor.h"
+#include "Core/tensor.h"
 #include "Kernals/attributes.h"
 #include "Kernals/matmul_params.h"
 #include <cuda_fp16.h>

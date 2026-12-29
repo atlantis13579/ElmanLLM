@@ -1,6 +1,23 @@
 #include "kernel.h"
 
 namespace elman {
+void launch_axis_write_cpu(uint32_t* out, const uint32_t* a, const uint32_t*, const uint32_t*,
+                           const KernelParams& p) {
+  const int axis = p.attribute(0);
+  const size_t inner = size_t(p.input_stride(KernelInput::A, axis)) * dtype_storage_bytes(DType(p.output_dtype()), 1);
+  const size_t width = inner * p.input_shape(KernelInput::A, axis);
+  const size_t pitch = inner * p.output_shape(axis);
+  const int count = input_count(KernelInput::A, p);
+  if (!count) {
+    return;
+  }
+  const int rows = count / (p.input_stride(KernelInput::A, axis) * p.input_shape(KernelInput::A, axis));
+  for (int row = 0; row < rows; ++row) {
+    std::memcpy(reinterpret_cast<uint8_t*>(out) + row * pitch + p.attribute(1) * inner,
+                reinterpret_cast<const uint8_t*>(a) + row * width, width);
+  }
+}
+
 void launch_concat_cpu(uint32_t* out, const uint32_t* a, const uint32_t* b,
                        const uint32_t* c, const KernelParams& p) {
   for (int i = 0; i < p.output_count(); ++i) {

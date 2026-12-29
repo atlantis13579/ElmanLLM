@@ -1,7 +1,7 @@
 #pragma once
 
-#include "Core/Tensor.h"
-#include "IO/Json.h"
+#include "Core/tensor.h"
+#include "IO/json.h"
 #include <memory>
 
 namespace elman {

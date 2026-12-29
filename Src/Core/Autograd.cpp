@@ -1,5 +1,7 @@
 #include "Core/Autograd.h"
+#include "Core/Autocast.h"
 #include "Core/Device.h"
+#include "Core/TensorDispatch.h"
 #include "Fusion/Fusion.h"
 
 #include <stdexcept>
@@ -74,6 +76,9 @@ void Tensor::backward(const Tensor& seed) {
   require(seed.shape() == shape() && seed.backend() == backend() && seed.device() == device(),
           "Backward seed mismatch");
   require(is_complex(seed.dtype()) == is_complex(dtype()), "Backward seed must match the real or complex output category");
+  // Forward has already selected each operation's dtype. A surrounding
+  // autocast scope must not cast backward matrix products a second time.
+  AutocastScope backward_precision(DType::Float32);
   graph::RecordingGuard no_grad;
   std::vector<std::shared_ptr<TensorNode>> topology = graph::topological_order(*this);
   for (std::shared_ptr<TensorNode>& node : topology) {
@@ -81,7 +86,12 @@ void Tensor::backward(const Tensor& seed) {
       node->gradient.reset();
     }
   }
-  autograd::accumulate(*this, cast(seed, dtype()));
+  // The caller may immediately reuse the seed buffer after backward.
+  const Tensor converted = cast(seed, dtype());
+  const Tensor owned = converted.node()->value == seed.node()->value
+                           ? dispatch_tensor("copy", shape(), {converted}, {}, dtype())
+                           : converted;
+  autograd::accumulate(*this, owned);
   for (auto it = topology.rbegin(); it != topology.rend(); ++it) {
     if ((*it)->gradient && (*it)->backward) {
       DeviceScope node_device((*it)->value->backend, (*it)->value->device_ordinal());

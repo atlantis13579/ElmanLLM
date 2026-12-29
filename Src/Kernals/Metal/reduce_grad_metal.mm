@@ -53,7 +53,8 @@ Tensor lower_reduce_grad(Graph m, const Operands& inputs, const KernelParams& p)
                                                       name:nil];
     Tensor zeros = m.sum(m.cast(zero, MPSDataTypeInt32), dims);
     Tensor zero_result = m.select(m.equal(zeros, m.integer(1)), nonzero_product, m.number(0, work.dataType));
-    return m.mul(upstream, m.select(zero, zero_result, m.div(reduced, work)));
+    Tensor no_zeros = m.select(m.equal(zeros, m.integer(0)), nonzero_product, m.number(0, work.dataType));
+    return m.mul(upstream, m.select(zero, zero_result, m.div(no_zeros, work)));
   }
   return nil;
 }

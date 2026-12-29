@@ -2,6 +2,8 @@
 #include "long_row_reduction.cuh"
 #include "integer_reduction.cuh"
 
+#include "Kernals/product_math.h"
+
 namespace elman {
 __global__ void kernel_prod_cuda(uint32_t* out, const uint32_t* a,
                                  const uint32_t* b, const uint32_t* c,
@@ -22,11 +24,9 @@ __global__ void kernel_prod_cuda(uint32_t* out, const uint32_t* a,
       WRITE_INT_OUTPUT(i, int32_t(integer_value));
       return;
     }
-    float value = 1.0f;
-    for (int j = 0; j < length; ++j) {
-      float x = READ_A(base + j * inner);
-      value = value * x;
-    }
+    const float value = product_math::reduce<float>(base, length, inner, [&](int index) {
+      return READ_A(index);
+    });
     WRITE_OUTPUT(i, value);
   }
 }

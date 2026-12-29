@@ -1,3 +1,4 @@
+#include "Inference/LLM/DenseCache.h"
 #include "Models/LLM/Qwen2.h"
 #include "Core/LocalFunction.h"
 #include "Inference/LLM/MemoryPlan.h"
@@ -275,15 +276,23 @@ Qwen2Output Qwen2::forward_impl(const Tensor& input_ids, const Tensor& attention
     require(previous >= 0 && previous <= c.max_positions && sequence <= c.max_positions - previous,
             "sequence exceeds configured context length");
     int total = previous + sequence, dim = c.head_dim();
+    int stored = previous;
+    const int limit = past ? past->append_limit : 0;
+    require(!limit || (limit <= c.max_positions && !trace && !capture_hidden),
+            "Reusable cache requires an untraced generation session");
     if (past) {
         require(past->layers.size() == layers_.size(), "cache layer count differs");
+        if (!past->layers.empty()) {
+            stored = past->layers.front().key.shape().at(2);
+        }
         for (const DecoderLayerCache& layer : past->layers) {
             for (const Tensor* tensor : {&layer.key, &layer.value})
-                require(tensor->defined() && tensor->shape() == Shape{batch, parallel_heads_.kv_heads, previous, dim} &&
+                require(tensor->defined() && tensor->shape() == Shape{batch, parallel_heads_.kv_heads, stored, dim} &&
                         tensor->backend() == backend_ && tensor->dtype() == dtype_, "cache shape, backend or dtype differs");
         }
     }
-    size_t host_bytes = qwen_host_workspace(c, size_t(batch), size_t(sequence), size_t(total), logits == Qwen2Logits::All,
+    const int attention_length = detail::cache_capacity(stored, previous, total, limit);
+    size_t host_bytes = qwen_host_workspace(c, size_t(batch), size_t(sequence), size_t(attention_length), logits == Qwen2Logits::All,
         tiled_attention_ && !trace, backend_ == Backend::CPU);
     if (tiled_attention_ && trace) host_bytes = checked_memory_add(host_bytes, checked_memory_mul(size_t(batch) * total, 8));
     MemoryReservation host_workspace(Backend::CPU, host_bytes);
@@ -316,19 +325,23 @@ Qwen2Output Qwen2::forward_impl(const Tensor& input_ids, const Tensor& attention
     if (append && direct) paged_map = std::make_unique<PagedAttentionMap>(append->attention_map(mask));
     Tensor causal_mask, padding_mask;
     if ((!tiled_attention_ && !direct) || trace) {
-        Shape mask_shape{batch, 1, sequence, total};
+        Shape mask_shape{batch, 1, sequence, attention_length};
         std::vector<float> causal(shape_element_count(mask_shape), 0);
         for (int b = 0; b < batch; ++b)
             for (int q = 0; q < sequence; ++q)
-                for (int k = 0; k < total; ++k)
+                for (int k = 0; k < attention_length; ++k)
                     if (k > previous + q || mask[size_t(b) * total + k] == 0)
-                        causal[(size_t(b) * sequence + q) * total + k] = minimum;
+                        causal[(size_t(b) * sequence + q) * attention_length + k] = minimum;
         causal_mask = Tensor::from_data(mask_shape, causal, backend_, false, dtype_);
     }
     if (tiled_attention_ && !direct) {
-        std::vector<float> padding(mask.size());
-        for (size_t i = 0; i < mask.size(); ++i) padding[i] = mask[i] ? 0 : minimum;
-        padding_mask = Tensor::from_data({batch, 1, 1, total}, padding, backend_, false, dtype_);
+        std::vector<float> padding(size_t(batch) * attention_length, minimum);
+        for (int b = 0; b < batch; ++b) {
+            for (int i = 0; i < total; ++i) {
+                padding[size_t(b) * attention_length + i] = mask[size_t(b) * total + i] ? 0 : minimum;
+            }
+        }
+        padding_mask = Tensor::from_data({batch, 1, 1, attention_length}, padding, backend_, false, dtype_);
     }
     std::pair<std::vector<float>, std::vector<float>> tables = rotary_values(positions);
     Tensor cosine = Tensor::from_data({batch, 1, sequence, dim}, tables.first, backend_, false, dtype_);
@@ -341,6 +354,9 @@ Qwen2Output Qwen2::forward_impl(const Tensor& input_ids, const Tensor& attention
     std::map<int, Tensor> weight_workspaces;
     const size_t workspace_count = std::max(quantized_layer_count_, logits == Qwen2Logits::None ? size_t(0) : quantized_head_count_);
     LocalFunction workspace_for{[&](int device, size_t count) {
+        if (batch == 1 && sequence == 1 && backend_ != Backend::Metal) {
+            return Tensor{};
+        }
         Tensor& workspace = weight_workspaces[device];
         if (count && (!workspace.defined() || workspace.numel() < count)) {
             require(count <= size_t(std::numeric_limits<int>::max()), "weight workspace exceeds indexing limits");
@@ -350,6 +366,7 @@ Qwen2Output Qwen2::forward_impl(const Tensor& input_ids, const Tensor& attention
     }};
     Qwen2Output result;
     result.cache.length = total;
+    result.cache.append_limit = limit;
     for (size_t i = 0; i < layers_.size(); ++i) {
         const int ordinal = placement_.layer_device(int(i));
         DeviceStage layer_device = placement_.enter_layer(int(i));
@@ -403,8 +420,8 @@ Qwen2Output Qwen2::forward_impl(const Tensor& input_ids, const Tensor& attention
             key = std::move(cached.key);
             value = std::move(cached.value);
         } else if (previous) {
-            key = concat({past->layers[i].key, key}, 2);
-            value = concat({past->layers[i].value, value}, 2);
+            key = detail::append_cache(past->layers[i].key, key, 2, previous, limit);
+            value = detail::append_cache(past->layers[i].value, value, 2, previous, limit);
         }
         PagedKVLayer logical{key, value};
         if (direct && (capture_hidden || trace)) logical = append->read_written(int(i));

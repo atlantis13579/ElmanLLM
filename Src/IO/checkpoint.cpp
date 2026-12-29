@@ -1,4 +1,4 @@
-#include "IO/Checkpoint.h"
+#include "IO/checkpoint.h"
 #include "Core/Device.h"
 #include "IO/AtomicFile.h"
 

@@ -1,6 +1,7 @@
 // NVRTC/driver based CUDA fusion compiler; only available in CUDA builds.
 #if defined(ELMAN_HAS_CUDA)
 
+#include "Backends/CudaSubmission.h"
 #include "Fusion/CudaCompiler.h"
 #include "Backends/CudaStream.h"
 #include <cuda.h>
@@ -13,10 +14,6 @@
 #include <sstream>
 #include <stdexcept>
 
-namespace elman {
-void submit_fusion_cuda(const std::vector<BufferPtr>& inputs, const std::vector<BufferPtr>& outputs,
-                        const std::function<void()>& launch);
-}
 namespace elman::fusion {
 namespace {
 void driver(CUresult status, const char* action) {

@@ -1,4 +1,4 @@
-#include "Core/Tensor.h"
+#include "Core/tensor.h"
 
 #include <limits>
 #include <stdexcept>

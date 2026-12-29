@@ -57,6 +57,7 @@ ELMAN_DOUBLE_HD inline double float64_pointwise_value(Float64Pointwise op, doubl
     case Float64Pointwise::Sign: return double(x > 0) - double(x < 0);
     case Float64Pointwise::Relu: return x < 0 ? 0. : x;
     case Float64Pointwise::Silu: return x / (1. + ::exp(-x));
+    case Float64Pointwise::Tanh: return ::tanh(x);
     case Float64Pointwise::Gelu: return .5 * x * (1. + ::tanh(.79788456080286535588 * (x + .044715 * x * x * x)));
     case Float64Pointwise::LeakyRelu: return x > 0 ? x : x * slope;
     case Float64Pointwise::Where: return x != 0 ? y : z;

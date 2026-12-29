@@ -1,5 +1,5 @@
 #pragma once
-#include "Core/Backend.h"
+#include "Core/backend.h"
 namespace elman {
 enum class LowPrecisionNormalization { None, Layer, Rms, Batch, Group, GroupInputGradient, GroupWeightGradient };
 // Attribute 8 selects forward (0), input (1), weight (2), or bias (3) gradient.

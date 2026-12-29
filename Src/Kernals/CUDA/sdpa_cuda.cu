@@ -10,17 +10,18 @@ __global__ void sdpa_rows(float* output,const float* a,const uint32_t* b,KernelP
     const int rank=p.input_rank(KernelInput::A), queries=p.input_shape(KernelInput::A,rank-2);
     const float scale=__int_as_float(p.attribute(sdpa_attr::scale));
     const float threshold=__int_as_float(p.attribute(sdpa_attr::threshold)), multiplier=__int_as_float(p.attribute(sdpa_attr::dropout_scale));
-    float values[Items], gradient[Items], total=0, maximum=-CUDART_INF_F;
-    bool has_nan=false;
+    float values[Items], total=0, maximum=-CUDART_INF_F;
+    [[maybe_unused]] float gradient[Items];
+    [[maybe_unused]] bool has_nan=false;
     #pragma unroll
     for(int j=0;j<Items;++j) {
         const int column=lane+j*32, index=row*width+column;
         const bool valid=row<rows && column<width;
         float x=valid?a[index]:0.f;
-        const float drop=elman_random(index,p.attribute(sdpa_attr::seed),0)>=threshold?multiplier:0.f;
         if constexpr(Backward) {
-            gradient[j]=valid?reinterpret_cast<const float*>(b)[index]*drop:0.f;
-            total=fmaf(x,gradient[j],total);
+            const bool keep = threshold == 0.f || elman_random(index, p.attribute(sdpa_attr::seed), 0) >= threshold;
+            gradient[j] = x != 0.f && keep ? reinterpret_cast<const float*>(b)[index] * multiplier : 0.f;
+            total = fmaf(x, gradient[j], total);
         } else {
             x=valid?__fmul_rn(x,scale):-CUDART_INF_F;
             if(valid && p.input_rank(KernelInput::B)>=0) {
@@ -33,7 +34,9 @@ __global__ void sdpa_rows(float* output,const float* a,const uint32_t* b,KernelP
                 if(p.input_dtype(KernelInput::B)==int(DType::Bool)) { if(!reinterpret_cast<const uint8_t*>(b)[offset]) x=-CUDART_INF_F; }
                 else x=__fadd_rn(x,reinterpret_cast<const float*>(b)[offset]);
             }
-            if(p.attribute(sdpa_attr::causal) && column>row%queries) x=-CUDART_INF_F;
+            if (p.attribute(sdpa_attr::causal) && column > int64_t(row % queries) + p.attribute(sdpa_attr::query_offset)) {
+                x = -CUDART_INF_F;
+            }
             has_nan=has_nan || isnan(x);
             maximum=fmaxf(maximum,x);
         }
@@ -50,11 +53,15 @@ __global__ void sdpa_rows(float* output,const float* a,const uint32_t* b,KernelP
     for(int j=0;j<Items;++j) {
         const int column=lane+j*32,index=row*width+column;
         if(row<rows && column<width) {
-            if constexpr(Backward) output[index]=__fmul_rn(__fmul_rn(values[j],__fsub_rn(gradient[j],total)),scale);
-            else {
+            if constexpr (Backward) {
+                output[index] = values[j] == 0.f ? 0.f : __fmul_rn(__fmul_rn(values[j], __fsub_rn(gradient[j], total)), scale);
+            } else {
                 const float probability=total==0.f?0.f:values[j]/total;
-                const float drop=elman_random(index,p.attribute(sdpa_attr::seed),0)>=threshold?multiplier:0.f;
-                output[index]=probability; output[rows*width+index]=probability*drop;
+                output[index] = probability;
+                if (!p.attribute(sdpa_attr::weights_only)) {
+                    const float drop = elman_random(index, p.attribute(sdpa_attr::seed), 0) >= threshold ? multiplier : 0.f;
+                    output[rows * width + index] = probability * drop;
+                }
             }
         }
     }
@@ -62,7 +69,8 @@ __global__ void sdpa_rows(float* output,const float* a,const uint32_t* b,KernelP
 template<bool Backward>
 void launch(uint32_t* output,const uint32_t* a,const uint32_t* b,const KernelParams& p) {
     const int width=p.input_shape(KernelInput::A,p.input_rank(KernelInput::A)-1);
-    const int count=Backward?p.output_count():p.output_count()/2, rows=count/width;
+    const int count = (Backward || p.attribute(sdpa_attr::weights_only)) ? p.output_count() : p.output_count() / 2;
+    const int rows = count / width;
     if(!rows) return;
     int power=32; while(power<width) power*=2;
     #define ELMAN_SDPA_CASE(n) case n: sdpa_rows<n/32,Backward><<<(rows+3)/4,dim3(32,4),0,current_cuda_stream()>>>(reinterpret_cast<float*>(output),reinterpret_cast<const float*>(a),b,p,rows,width); break;

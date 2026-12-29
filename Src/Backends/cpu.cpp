@@ -1,7 +1,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <unordered_map>
-#include "Core/Backend.h"
+#include "Core/backend.h"
 #include "Backends/HostWords.h"
 #include "Kernals/integer_pointwise.h"
 #include "Kernals/packed_integer_cast.h"
