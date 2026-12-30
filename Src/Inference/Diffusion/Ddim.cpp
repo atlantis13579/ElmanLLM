@@ -51,13 +51,15 @@ DdimScheduler::DdimScheduler(const Json& config, int inference_steps) {
       config.string_or("prediction_type", "epsilon") != "epsilon" ||
       config.bool_or("thresholding", false) || config.bool_or("rescale_betas_zero_snr", false))
     throw std::invalid_argument("DDIM configuration requires leading timesteps and epsilon prediction");
-  const bool clip = config.bool_or("clip_sample", true);
+  const bool clip = config.bool_or("clip_sample", false);
   clip_range_ = clip ? static_cast<float>(config.number_or("clip_sample_range", 1.0)) : 0.0f;
-  if (clip && (!(clip_range_ > 0.0f) || !std::isfinite(clip_range_)))
+  if (clip && (!(clip_range_ > 0.0f) || !std::isfinite(clip_range_))) {
     throw std::invalid_argument("Invalid DDIM clipping range");
+  }
   ratio_ = train_steps / inference_steps;
-  if (int64_t(inference_steps - 1) * ratio_ + offset >= train_steps)
+  if (offset >= train_steps) {
     throw std::invalid_argument("DDIM timesteps exceed the schedule");
+  }
 
   alpha_products_.reserve(train_steps);
   double product = 1;
@@ -70,26 +72,37 @@ DdimScheduler::DdimScheduler(const Json& config, int inference_steps) {
   }
   final_alpha_ = config.bool_or("set_alpha_to_one", true) ? 1.0f : alpha_products_.front();
   timesteps_.reserve(inference_steps);
-  for (int i = inference_steps - 1; i >= 0; --i) timesteps_.push_back(i * ratio_ + offset);
+  for (int i = inference_steps - 1; i >= 0; --i) {
+    timesteps_.push_back(std::min(i * ratio_ + offset, train_steps - 1));
+  }
 }
 
 DdimStep DdimScheduler::step(size_t index, const Tensor& noise, const Tensor& latent) const {
   if (index >= timesteps_.size() || !noise.defined() || !latent.defined() ||
       noise.shape() != latent.shape() || noise.dtype() != latent.dtype() ||
-      !is_compute_float(latent.dtype()) || noise.backend() != latent.backend() || noise.device() != latent.device())
+      !is_compute_float(latent.dtype()) || noise.backend() != latent.backend() || noise.device() != latent.device()) {
     throw std::invalid_argument("Invalid DDIM step tensors or index");
+  }
   DeviceScope owner(latent.backend(), latent.device());
   const int timestep = timesteps_[index];
-  const int previous = timestep - ratio_;
+  const int previous = index + 1 < timesteps_.size() ? timesteps_[index + 1] : timestep - ratio_;
   const float alpha = alpha_products_[timestep];
   const float previous_alpha = previous >= 0 ? alpha_products_[previous] : final_alpha_;
-  Tensor original = scale_latent(sub(latent, scale_latent(noise, std::sqrt(1.0f - alpha))), std::sqrt(alpha), true);
+  const float sqrt_alpha = std::sqrt(alpha);
+  const float sqrt_one_minus_alpha = std::sqrt(1.0f - alpha);
+  Tensor original = scale_latent(sub(latent, scale_latent(noise, sqrt_one_minus_alpha)), sqrt_alpha, true);
+  Tensor effective_noise = noise;
   if (clip_range_ > 0.0f) {
     Tensor high = Tensor::from_data({}, {clip_range_}, latent.backend(), false, latent.dtype());
     Tensor low = Tensor::from_data({}, {-clip_range_}, latent.backend(), false, latent.dtype());
     original = maximum(low, minimum(original, high));
+    if (sqrt_one_minus_alpha > 0.0f) {
+      effective_noise = scale_latent(sub(latent, scale_latent(original, sqrt_alpha)), sqrt_one_minus_alpha, true);
+    }
   }
-  return {add(scale_latent(original, std::sqrt(previous_alpha)), scale_latent(noise, std::sqrt(1.0f - previous_alpha))), original};
+  return {add(scale_latent(original, std::sqrt(previous_alpha)),
+              scale_latent(effective_noise, std::sqrt(1.0f - previous_alpha))),
+          original};
 }
 
 }  // namespace elman

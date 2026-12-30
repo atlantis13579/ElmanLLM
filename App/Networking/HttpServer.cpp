@@ -87,8 +87,16 @@ HttpRequest receive(const TcpStream& stream, const HttpOptions& options) {
         })) {
       throw HttpError(400, "invalid_http", "Invalid header value");
     }
-    if (!request.headers.emplace(name, data).second) {
-      throw HttpError(400, "duplicate_header", "Duplicate HTTP header");
+    const bool singleton_header =
+        name == "host" || name == "content-length" || name == "content-type" ||
+        name == "authorization" || name == "transfer-encoding" ||
+        name == "expect" || name == "content-encoding";
+    auto inserted = request.headers.emplace(name, data);
+    if (!inserted.second) {
+      if (singleton_header) {
+        throw HttpError(400, "duplicate_header", "Duplicate HTTP header");
+      }
+      inserted.first->second += (name == "cookie" ? "; " : ", ") + data;
     }
   }
   if (!request.headers.count("host") || request.headers.at("host").empty()) {
@@ -125,6 +133,9 @@ HttpRequest receive(const TcpStream& stream, const HttpOptions& options) {
     }
   } else if (request.method == "POST") {
     throw HttpError(411, "length_required", "Content-Length is required");
+  }
+  if (length > 0 && (request.method == "GET" || request.method == "HEAD" || request.method == "OPTIONS")) {
+    throw HttpError(400, "unexpected_body", "Request body is not allowed for this method");
   }
   buffer.erase(0, end + 4);
   if (buffer.size() > length) {

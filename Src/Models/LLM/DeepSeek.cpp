@@ -102,7 +102,8 @@ DeepSeekConfig DeepSeekConfig::from_json(const Json& value) {
         if (method == "greedy") c.routing.groups = c.routing.selected_groups = 1;
         c.routing.group_score = method == "noaux_tc" ? ExpertGroupScore::TopTwo : ExpertGroupScore::Maximum;
         c.routing.normalize = value.bool_or("norm_topk_prob", false) && c.routing.top_k > 1;
-        c.routing.scale_normalized = c.model_type == "deepseek_v3";
+        c.routing.scale_normalized = c.model_type == "deepseek_v3" ||
+                                     (c.routing.normalize && value.contains("routed_scaling_factor"));
         c.routing.validate();
     }
     if (value.contains("rope_scaling") && !value.at("rope_scaling").is_null()) {
@@ -187,8 +188,15 @@ DeepSeek::DeepSeek(const std::string& directory, Backend backend, DType dtype, b
             layer.query_a = matrix(p + "self_attn.q_a_proj.weight", {c.query_rank, c.hidden});
             layer.query_b = matrix(p + "self_attn.q_b_proj.weight", {query_width, c.query_rank});
             layer.query_norm = dense(p + "self_attn.q_a_layernorm.weight", {c.query_rank}, dtype);
-            if (c.attention_bias) layer.query_bias = dense(p + "self_attn.q_a_proj.bias", {c.query_rank}, dtype);
-        } else layer.query = matrix(p + "self_attn.q_proj.weight", {query_width, c.hidden});
+            if (c.attention_bias) {
+                layer.query_bias = dense(p + "self_attn.q_a_proj.bias", {c.query_rank}, dtype);
+            }
+        } else {
+            layer.query = matrix(p + "self_attn.q_proj.weight", {query_width, c.hidden});
+            if (c.attention_bias) {
+                layer.query_bias = dense(p + "self_attn.q_proj.bias", {query_width}, dtype);
+            }
+        }
         layer.latent_a = matrix(p + "self_attn.kv_a_proj_with_mqa.weight", {c.latent_cache_rank + c.rotary_dimension, c.hidden});
         layer.latent_b = matrix(p + "self_attn.kv_b_proj.weight", {c.heads * (c.plain_dimension + c.value_dimension), c.latent_cache_rank});
         if (absorbed_attention_ && layer.latent_b.dense.defined()) {
@@ -332,7 +340,7 @@ DecoderOutput DeepSeek::forward(const Tensor& input_ids, const Tensor& attention
         if (capture_hidden) result.hidden_states.push_back(hidden);
         Tensor normalized = rms_norm(hidden, layer.input_norm, c.rms_epsilon, RmsNormRounding::Normalized);
         Tensor query = c.query_rank ? layer.query_b.linear(rms_norm(layer.query_a.linear(normalized, layer.query_bias, workspace),
-            layer.query_norm, c.rms_epsilon, RmsNormRounding::Normalized), {}, workspace) : layer.query.linear(normalized, {}, workspace);
+            layer.query_norm, c.rms_epsilon, RmsNormRounding::Normalized), {}, workspace) : layer.query.linear(normalized, layer.query_bias, workspace);
         query = transpose(reshape(query, {batch, sequence, c.heads, c.plain_dimension + c.rotary_dimension}), 1, 2);
         Tensor plain_query = slice(query, -1, 0, c.plain_dimension);
         Tensor rotary_query = rotate(slice(query, -1, c.plain_dimension, c.plain_dimension + c.rotary_dimension), cosine, sine);

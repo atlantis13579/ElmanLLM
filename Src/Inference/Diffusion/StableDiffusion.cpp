@@ -26,11 +26,12 @@ std::string diffusion_progress_text(const DiffusionProgress& progress) {
 }
 
 StableDiffusion::StableDiffusion(InferenceSession text_encoder, InferenceSession denoiser,
-                                 InferenceSession vae_decoder, double latent_scaling)
+                                 InferenceSession vae_decoder, double latent_scaling, double latent_shift)
     : text_encoder_(std::move(text_encoder)), denoiser_(std::move(denoiser)),
-      vae_decoder_(std::move(vae_decoder)), latent_scaling_(latent_scaling) {
-  if (!(latent_scaling_ > 0) || !std::isfinite(latent_scaling_))
+      vae_decoder_(std::move(vae_decoder)), latent_scaling_(latent_scaling), latent_shift_(latent_shift) {
+  if (!(latent_scaling_ > 0) || !std::isfinite(latent_scaling_) || !std::isfinite(latent_shift_)) {
     throw std::invalid_argument("Invalid Stable Diffusion latent scaling");
+  }
   for (const InferenceSession* component : {&text_encoder_, &vae_decoder_}) {
     if (component->backend() != denoiser_.backend() || component->device() != denoiser_.device())
       throw std::invalid_argument("Stable Diffusion sessions must use the same device");
@@ -45,7 +46,7 @@ StableDiffusionOutput StableDiffusion::generate(const Tensor& prompt_ids, const 
   if (!std::isfinite(guidance) || guidance < 0 || initial_latent.shape().size() != 4 ||
       prompt_ids.shape().size() != 2 || initial_latent.shape()[0] != prompt_ids.shape()[0])
     throw std::invalid_argument("Invalid Stable Diffusion batch or guidance");
-  const bool guided = guidance > 1.0;
+  const bool guided = std::abs(guidance - 1.0) > 1e-6;
   if (guided && (!negative_ids.defined() || negative_ids.shape() != prompt_ids.shape()))
     throw std::invalid_argument("Guided diffusion requires matching negative prompt input IDs");
   const Backend backend = denoiser_.backend();
@@ -91,7 +92,11 @@ Tensor StableDiffusion::decode_latent(const Tensor& latent, const DiffusionTrace
   const Backend backend = vae_decoder_.backend();
   DeviceScope owner(backend, vae_decoder_.device());
   graph::RecordingGuard no_grad;
-  Tensor decoded = vae_decoder_.run({{"latent", div(latent, latent_scaling_)}}).at("sample");
+  Tensor unscaled = div(latent, latent_scaling_);
+  if (latent_shift_ != 0.0) {
+    unscaled = add(unscaled, latent_shift_);
+  }
+  Tensor decoded = vae_decoder_.run({{"latent", unscaled}}).at("sample");
   if (trace) trace("vae_output", decoded);
   Tensor image = add(mul(decoded, 0.5), 0.5);
   return maximum(Tensor::zeros({}, backend, false, image.dtype()),
@@ -117,7 +122,7 @@ DiffusionSession DiffusionSession::load(const std::filesystem::path& root, Backe
   if (channels != vae.session.inputs().at("latent").shape[1] ||
       text.outputs().at("last_hidden_state").shape[2] != denoiser.inputs().at("encoder_hidden_states").shape[2])
     throw std::invalid_argument("Diffusion component dimensions are incompatible");
-  StableDiffusion pipeline(std::move(text), std::move(denoiser), std::move(vae.session), vae.latent_scaling);
+  StableDiffusion pipeline(std::move(text), std::move(denoiser), std::move(vae.session), vae.latent_scaling, vae.latent_shift);
   return DiffusionSession(std::move(pipeline), std::move(tokenizer), std::move(scheduler),
                           backend, device, dtype, channels, vae.spatial_factor);
 }
@@ -149,7 +154,8 @@ StableDiffusionOutput DiffusionSession::generate(const DiffusionInput& input, co
   LocalFunction ids{[&](const std::string& prompt) {
     return Tensor::from_int_data({1, tokenizer_.length()}, tokenizer_.encode(prompt), backend_);
   }};
-  return pipeline_.generate(ids(input.prompt), input.guidance > 1 ? ids(input.negative_prompt) : Tensor{},
+  const bool guided = std::abs(input.guidance - 1.0) > 1e-6;
+  return pipeline_.generate(ids(input.prompt), guided ? ids(input.negative_prompt) : Tensor{},
                             initial, schedule, input.guidance, trace, progress, after_step);
 }
 

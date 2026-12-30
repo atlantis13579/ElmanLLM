@@ -5,6 +5,9 @@ Tensor lower_gated_delta(Graph m, const Operands& inputs, const KernelParams& p)
     const int batch = p.input_shape(KernelInput::A, 0), time = p.input_shape(KernelInput::A, 1);
     const int heads = p.input_shape(KernelInput::A, 2), width = p.attribute(0), columns = p.attribute(1);
     Tensor state = inputs[2];
+    if (time == 0) {
+        return m.reshape(state, @[@(batch * heads * width * columns)]);
+    }
     NSMutableArray<MPSGraphTensor*>* values = [NSMutableArray arrayWithCapacity:time];
     for (int t = 0; t < time; ++t) {
         Tensor packed = m.reshape(m.slice(inputs[0], 1, t, 1), @[@(batch), @(heads), @(2 * width + columns)]);

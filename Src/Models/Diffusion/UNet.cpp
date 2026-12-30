@@ -19,24 +19,46 @@ using namespace inference;
 
 struct UNetConfig {
   std::vector<int> channels;
+  std::vector<int> stage_heads;
   std::vector<bool> down_attention, up_attention;
-  int in, out, context, groups, repeats, heads, time_width;
+  int in, out, context, groups, repeats, time_width;
   double epsilon, frequency_shift;
   bool flip;
   explicit UNetConfig(const Json& config)
       : channels(block_channels(config)), in(config.at("in_channels").integer()), out(config.at("out_channels").integer()),
         context(config.at("cross_attention_dim").integer()), groups(config.int_or("norm_num_groups", 32)),
-        repeats(config.int_or("layers_per_block", 2)), heads(config.int_or("attention_head_dim", 8)),
+        repeats(config.int_or("layers_per_block", 2)),
         time_width(channels.front() * 4), epsilon(config.number_or("norm_eps", 1e-5)),
         frequency_shift(config.number_or("freq_shift", 0)), flip(config.bool_or("flip_sin_to_cos", true)) {
-    if (in <= 0 || in != out || context <= 0 || repeats < 1 || repeats > 16 || groups <= 0 || heads <= 0 ||
+    const bool has_num_heads = config.contains("num_attention_heads") && !config.at("num_attention_heads").is_null();
+    const Json head_spec = has_num_heads ? config.at("num_attention_heads")
+                                         : (config.contains("attention_head_dim") && !config.at("attention_head_dim").is_null()
+                                                ? config.at("attention_head_dim")
+                                                : Json(8));
+    if (head_spec.is_array()) {
+      for (const Json& item : head_spec.array()) {
+        stage_heads.push_back(item.integer());
+      }
+    } else {
+      stage_heads.assign(channels.size(), head_spec.integer());
+    }
+    if (stage_heads.size() != channels.size()) {
+      throw std::invalid_argument("U-Net attention head configuration does not match channel stages");
+    }
+    for (size_t i = 0; i < stage_heads.size(); ++i) {
+      if (stage_heads[i] <= 0 || channels[i] % stage_heads[i] != 0) {
+        throw std::invalid_argument("Invalid U-Net attention head count for channel stage");
+      }
+    }
+    if (in <= 0 || in != out || context <= 0 || repeats < 1 || repeats > 16 || groups <= 0 ||
         channels.front() / 2 <= frequency_shift || !(epsilon > 0) ||
         config.string_or("act_fn", "silu") != "silu" || config.bool_or("center_input_sample", false) ||
         config.bool_or("use_linear_projection", false) || config.bool_or("only_cross_attention", false) ||
         config.int_or("downsample_padding", 1) != 1 || config.int_or("transformer_layers_per_block", 1) != 1 ||
         config.number_or("mid_block_scale_factor", 1) != 1 || config.number_or("resnet_out_scale_factor", 1) != 1 ||
-        config.string_or("mid_block_type", "UNetMidBlock2DCrossAttn") != "UNetMidBlock2DCrossAttn")
+        config.string_or("mid_block_type", "UNetMidBlock2DCrossAttn") != "UNetMidBlock2DCrossAttn") {
       throw std::invalid_argument("Unsupported Stable Diffusion U-Net configuration");
+    }
     for (const Json& value : config.at("down_block_types").array()) {
       const std::string type = value.string();
       if (type != "CrossAttnDownBlock2D" && type != "DownBlock2D") throw std::invalid_argument("Unknown U-Net down block " + type);
@@ -56,11 +78,13 @@ struct UNetBlock {
   ResnetBlock resnet;
   std::optional<SpatialTransformer> attention;
   UNetBlock(const ComponentWeights& weights, const std::string& prefix, int layer, int input, int output,
-            bool use_attention, const UNetConfig& config)
+            bool use_attention, int heads, const UNetConfig& config)
       : resnet(weights, prefix + ".resnets." + std::to_string(layer), input, output,
                config.groups, config.epsilon, config.time_width) {
-    if (use_attention) attention.emplace(weights, prefix + ".attentions." + std::to_string(layer), output,
-                                         config.context, config.heads, config.groups);
+    if (use_attention) {
+      attention.emplace(weights, prefix + ".attentions." + std::to_string(layer), output,
+                        config.context, heads, config.groups);
+    }
   }
   Tensor operator()(const Tensor& input, const Tensor& context, const Tensor& time) const {
     Tensor value = resnet(input, time);
@@ -86,16 +110,17 @@ struct UNet {
         final_norm(model_weights::group_norm(weights, "conv_norm_out", config.channels.front(), config.groups, config.epsilon)),
         time_first(model_weights::linear(weights, "time_embedding.linear_1", config.channels.front(), config.time_width)),
         time_second(model_weights::linear(weights, "time_embedding.linear_2", config.time_width, config.time_width)),
-        mid_first(weights, "mid_block", 0, config.channels.back(), config.channels.back(), true, config),
-        mid_second(weights, "mid_block", 1, config.channels.back(), config.channels.back(), false, config) {
+        mid_first(weights, "mid_block", 0, config.channels.back(), config.channels.back(), true, config.stage_heads.back(), config),
+        mid_second(weights, "mid_block", 1, config.channels.back(), config.channels.back(), false, config.stage_heads.back(), config) {
     int current = config.channels.front();
     std::vector<int> skip{current};
     for (size_t level = 0; level < config.channels.size(); ++level) {
       const std::string prefix = "down_blocks." + std::to_string(level);
       const int width = config.channels[level];
+      const int heads = config.stage_heads[level];
       UNetStage& stage = down.emplace_back();
       for (int layer = 0; layer < config.repeats; ++layer) {
-        stage.blocks.emplace_back(weights, prefix, layer, current, width, config.down_attention[level], config);
+        stage.blocks.emplace_back(weights, prefix, layer, current, width, config.down_attention[level], heads, config);
         current = width;
         skip.push_back(current);
       }
@@ -106,10 +131,12 @@ struct UNet {
     }
     for (size_t level = 0; level < config.channels.size(); ++level) {
       const std::string prefix = "up_blocks." + std::to_string(level);
-      const int width = config.channels[config.channels.size() - 1 - level];
+      const size_t rev = config.channels.size() - 1 - level;
+      const int width = config.channels[rev];
+      const int heads = config.stage_heads[rev];
       UNetStage& stage = up.emplace_back();
       for (int layer = 0; layer <= config.repeats; ++layer) {
-        stage.blocks.emplace_back(weights, prefix, layer, current + skip.back(), width, config.up_attention[level], config);
+        stage.blocks.emplace_back(weights, prefix, layer, current + skip.back(), width, config.up_attention[level], heads, config);
         skip.pop_back();
         current = width;
       }

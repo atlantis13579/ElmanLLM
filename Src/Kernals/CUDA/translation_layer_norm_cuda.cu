@@ -49,8 +49,12 @@ __device__ float reduce_translation_row(const uint32_t* a, KernelParams p, float
     }
   }
   __syncthreads();
-  for (int offset = 1; offset < 32; offset <<= 1)
-    value += __shfl_down_sync(0xffffffff, value, offset);
+  const int total_threads = width * int(blockDim.y);
+  const unsigned mask = total_threads < 32 ? ((1u << total_threads) - 1u) : 0xffffffffu;
+  const int lanes = width < 32 ? width : 32;
+  for (int offset = 1; offset < lanes; offset <<= 1) {
+    value += __shfl_down_sync(mask, value, offset, lanes);
+  }
   return __fmul_rn(value, 1.0f / float(length));
 }
 

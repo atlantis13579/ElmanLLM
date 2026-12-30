@@ -43,10 +43,18 @@ void launch_low_precision_loss_cpu(LowPrecisionLoss op, uint32_t* output, const 
         const int64_t mask = (int64_t(1) << power) - 1;
         float partial[8]{};
         for (int row = 0; row < rows; ++row) {
-            partial[0] -= values[row * columns + ids[row]];
+            const int32_t target = ids[row];
+            if (target >= 0 && target < columns) {
+                partial[0] -= values[row * columns + target];
+            } else {
+                partial[0] += std::numeric_limits<float>::infinity();
+            }
             for (int level = 0; level < 7; ++level) {
-                if (int64_t(row) & (mask << (level * power))) break;
-                partial[level + 1] += partial[level]; partial[level] = 0;
+                if (int64_t(row) & (mask << (level * power))) {
+                    break;
+                }
+                partial[level + 1] += partial[level];
+                partial[level] = 0;
             }
         }
         float total = 0;

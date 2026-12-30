@@ -19,6 +19,8 @@ struct Allocation {
 };
 using Key = std::tuple<MemoryKind, DType, size_t>;
 thread_local std::vector<std::weak_ptr<AllocationPoolState>> pools;
+std::mutex global_pools_mutex;
+std::vector<std::weak_ptr<AllocationPoolState>> global_pools;
 }
 
 struct AllocationPoolState {
@@ -84,13 +86,23 @@ struct AllocationPoolState {
         counters.reserved_bytes -= allocation->bytes;
     }
     size_t clear(bool closing = false) {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (closing) closed = true;
-        size_t released = counters.cached_bytes;
-        for (const std::pair<const Key, std::vector<std::shared_ptr<Allocation>>>& item : idle) counters.evictions += item.second.size();
-        counters.reserved_bytes -= released;
-        counters.cached_bytes = 0;
-        idle.clear();
+        std::map<Key, std::vector<std::shared_ptr<Allocation>>> evicted;
+        size_t released = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (closing) {
+                closed = true;
+            }
+            released = counters.cached_bytes;
+            for (const std::pair<const Key, std::vector<std::shared_ptr<Allocation>>>& item : idle) {
+                counters.evictions += item.second.size();
+            }
+            counters.reserved_bytes -= released;
+            counters.cached_bytes = 0;
+            evicted.swap(idle);
+        }
+        // Destroy evicted buffers outside the pool lock so backend free calls do not serialize other threads.
+        evicted.clear();
         return released;
     }
 };
@@ -107,9 +119,27 @@ struct Lease {
 std::shared_ptr<AllocationPoolState> current(Backend backend, int device) {
     for (auto it = pools.rbegin(); it != pools.rend(); ++it) {
         std::shared_ptr<AllocationPoolState> pool = it->lock();
-        if (pool && pool->backend == backend && pool->device == device && pool->active()) return pool;
+        if (pool && pool->backend == backend && pool->device == device && pool->active()) {
+            return pool;
+        }
     }
     return {};
+}
+std::vector<std::shared_ptr<AllocationPoolState>> snapshot_global_pools(Backend backend, int device) {
+    std::vector<std::shared_ptr<AllocationPoolState>> active_pools;
+    std::lock_guard<std::mutex> lock(global_pools_mutex);
+    for (auto it = global_pools.begin(); it != global_pools.end();) {
+        std::shared_ptr<AllocationPoolState> pool = it->lock();
+        if (!pool) {
+            it = global_pools.erase(it);
+            continue;
+        }
+        if (pool->backend == backend && pool->device == device) {
+            active_pools.push_back(std::move(pool));
+        }
+        ++it;
+    }
+    return active_pools;
 }
 }
 
@@ -117,12 +147,21 @@ AllocationPool::AllocationPool(Backend backend, size_t target_bytes, bool reuse)
     : state_(std::make_shared<AllocationPoolState>(backend, target_bytes, reuse)) {
     pools.erase(std::remove_if(pools.begin(), pools.end(), [](const std::weak_ptr<AllocationPoolState>& pool) { return pool.expired(); }), pools.end());
     pools.push_back(state_);
+    std::lock_guard<std::mutex> lock(global_pools_mutex);
+    global_pools.erase(std::remove_if(global_pools.begin(), global_pools.end(), [](const std::weak_ptr<AllocationPoolState>& pool) { return pool.expired(); }), global_pools.end());
+    global_pools.push_back(state_);
 }
 AllocationPool::~AllocationPool() {
     state_->clear(true);
     pools.erase(std::remove_if(pools.begin(), pools.end(), [&](const std::weak_ptr<AllocationPoolState>& pool) {
-        std::shared_ptr<AllocationPoolState> value = pool.lock(); return !value || value == state_;
+        std::shared_ptr<AllocationPoolState> value = pool.lock();
+        return !value || value == state_;
     }), pools.end());
+    std::lock_guard<std::mutex> lock(global_pools_mutex);
+    global_pools.erase(std::remove_if(global_pools.begin(), global_pools.end(), [&](const std::weak_ptr<AllocationPoolState>& pool) {
+        std::shared_ptr<AllocationPoolState> value = pool.lock();
+        return !value || value == state_;
+    }), global_pools.end());
 }
 AllocationPoolStats AllocationPool::stats() const { return state_->stats(); }
 void AllocationPool::clear() { state_->clear(); }
@@ -130,9 +169,9 @@ void AllocationPool::clear() { state_->clear(); }
 size_t reclaim_cached_allocations(Backend backend) {
     size_t released = 0;
     const int device = detail::allocation_device(backend);
-    for (std::weak_ptr<AllocationPoolState>& weak : pools) {
-        std::shared_ptr<AllocationPoolState> pool = weak.lock();
-        if (pool && pool->backend == backend && pool->device == device) released += pool->clear();
+    const std::vector<std::shared_ptr<AllocationPoolState>> registered = snapshot_global_pools(backend, device);
+    for (const std::shared_ptr<AllocationPoolState>& pool : registered) {
+        released += pool->clear();
     }
     return released;
 }
@@ -140,16 +179,20 @@ void prepare_cached_allocation(Backend backend, size_t bytes) {
     const int device = detail::allocation_device(backend);
     size_t target = std::numeric_limits<size_t>::max();
     bool limited = false;
-    for (std::weak_ptr<AllocationPoolState>& weak : pools) {
-        std::shared_ptr<AllocationPoolState> pool = weak.lock();
-        if (pool && pool->backend == backend && pool->device == device && pool->target && pool->active()) {
+    const std::vector<std::shared_ptr<AllocationPoolState>> registered = snapshot_global_pools(backend, device);
+    for (const std::shared_ptr<AllocationPoolState>& pool : registered) {
+        if (pool->target && pool->active()) {
             target = std::min(target, pool->target);
             limited = true;
         }
     }
-    if (!limited) return;
-    size_t current = memory_stats(backend).live_bytes();
-    if (current > target || bytes > target - current) reclaim_cached_allocations(backend);
+    if (!limited) {
+        return;
+    }
+    const size_t current = memory_stats(backend).live_bytes();
+    if (current > target || bytes > target - current) {
+        reclaim_cached_allocations(backend);
+    }
 }
 
 BufferPtr detail::pooled_allocate(Backend backend, size_t count, DType dtype, MemoryKind kind,

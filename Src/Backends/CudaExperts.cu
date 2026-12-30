@@ -1,4 +1,5 @@
 #include "Backends/CudaSubmission.h"
+#include "Core/CommandGraph.h"
 #include "Inference/LLM/RoutedMLP.h"
 #include "Core/Device.h"
 #include "Core/Graph.h"
@@ -199,27 +200,38 @@ Tensor routed_mlp(const CudaExpertTable& table, const Tensor& input, const Exper
     std::vector<BufferPtr> inputs = table.storage;
     inputs.insert(inputs.end(), {table.descriptors, input.node()->value, ids.node()->value, weights.node()->value});
     fusion::flush();
-    submit_fusion_cuda(inputs, {mid, out, result.node()->value}, [&] {
+    const BufferPtr desc_buf = table.descriptors;
+    const BufferPtr in_buf = input.node()->value;
+    const BufferPtr ids_buf = ids.node()->value;
+    const BufferPtr weights_buf = weights.node()->value;
+    const BufferPtr res_buf = result.node()->value;
+    const int expert_count = table.count;
+    const DType table_dtype = table.dtype;
+    std::function<void()> launch_experts = [=] {
         const cudaStream_t stream = current_cuda_stream();
-        const Matrix* matrices = static_cast<const Matrix*>(table.descriptors->raw_pointer());
-        const int32_t* indices = static_cast<const int32_t*>(ids.node()->value->raw_pointer());
-        const float* scores = static_cast<const float*>(weights.node()->value->raw_pointer());
+        const Matrix* matrices = static_cast<const Matrix*>(desc_buf->raw_pointer());
+        const int32_t* indices = static_cast<const int32_t*>(ids_buf->raw_pointer());
+        const float* scores = static_cast<const float*>(weights_buf->raw_pointer());
         uint32_t* up = static_cast<uint32_t*>(mid->raw_pointer());
         uint32_t* down = static_cast<uint32_t*>(out->raw_pointer());
         for (int start = 0; start < tokens; ) {
             const int n = std::min(tile, tokens - start);
-            const size_t offset = dtype_storage_bytes(table.dtype, start * h);
-            const uint8_t* x = static_cast<const uint8_t*>(input.node()->value->raw_pointer()) + offset;
-            uint8_t* y = static_cast<uint8_t*>(result.node()->value->raw_pointer()) + offset;
+            const size_t offset = dtype_storage_bytes(table_dtype, start * h);
+            const uint8_t* x = static_cast<const uint8_t*>(in_buf->raw_pointer()) + offset;
+            uint8_t* y = static_cast<uint8_t*>(res_buf->raw_pointer()) + offset;
             project<true><<<(unsigned(n * k * d) + 7) / 8, 256, 0, stream>>>(
-                matrices, table.count, indices + start * k, k, reinterpret_cast<const uint32_t*>(x), up, h, d, n * k * d, dtype);
+                matrices, expert_count, indices + start * k, k, reinterpret_cast<const uint32_t*>(x), up, h, d, n * k * d, dtype);
             project<false><<<(unsigned(n * k * h) + 7) / 8, 256, 0, stream>>>(
-                matrices, table.count, indices + start * k, k, up, down, d, h, n * k * h, dtype);
+                matrices, expert_count, indices + start * k, k, up, down, d, h, n * k * h, dtype);
             mix<<<(unsigned(n * h) + 255) / 256, 256, 0, stream>>>(
                 down, scores + start * k, reinterpret_cast<uint32_t*>(y), h, k, n * h, dtype);
             start += n;
         }
-    });
+    };
+    submit_fusion_cuda(inputs, {mid, out, res_buf}, launch_experts);
+    if (detail::recording_cuda_graph()) {
+        detail::record_custom_cuda_command(res_buf, inputs, {mid, out}, std::move(launch_experts));
+    }
     return result;
 }
 } // namespace elman::detail

@@ -29,7 +29,7 @@ struct StableDiffusionOutput {
 class StableDiffusion {
  public:
   StableDiffusion(InferenceSession text_encoder, InferenceSession denoiser,
-                  InferenceSession vae_decoder, double latent_scaling);
+                  InferenceSession vae_decoder, double latent_scaling, double latent_shift = 0.0);
   StableDiffusionOutput generate(const Tensor& prompt_ids, const Tensor& negative_ids,
                                  const Tensor& initial_latent, const DdimScheduler& scheduler,
                                  double guidance = 7.5, const DiffusionTrace& trace = {},
@@ -40,6 +40,7 @@ class StableDiffusion {
  private:
   InferenceSession text_encoder_, denoiser_, vae_decoder_;
   double latent_scaling_;
+  double latent_shift_ = 0.0;
 };
 
 struct DiffusionInput {

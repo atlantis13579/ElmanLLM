@@ -29,11 +29,26 @@ __device__ inline float elman_cuda_decode(std::uint32_t word, int dtype) {
                     : (dtype == 1 ? float(static_cast<int>(word))
                                   : (word != 0 ? 1.0f : 0.0f));
 }
+__device__ inline int elman_cuda_saturate_int32(float value) {
+  if (isnan(value)) {
+    return 0;
+  }
+  if (value >= 2147483648.0f) {
+    return 2147483647;
+  }
+  if (value <= -2147483648.0f) {
+    return -2147483647 - 1;
+  }
+  return static_cast<int>(value);
+}
 __device__ inline int elman_cuda_decode_int(std::uint32_t word, int dtype) {
-  if (dtype == 3 || dtype == 4) return int(elman_cuda_decode(word, dtype));
-  return dtype == 0
-             ? int(__uint_as_float(word))
-             : (dtype == 1 ? static_cast<int>(word) : (word != 0 ? 1 : 0));
+  if (dtype == 3 || dtype == 4) {
+    return elman_cuda_saturate_int32(elman_cuda_decode(word, dtype));
+  }
+  if (dtype == 0) {
+    return elman_cuda_saturate_int32(__uint_as_float(word));
+  }
+  return dtype == 1 ? static_cast<int>(word) : (word != 0 ? 1 : 0);
 }
 __device__ inline std::uint32_t elman_cuda_encode(float value, int dtype) {
   if (dtype == 3) return __half_as_ushort(__float2half_rn(value));

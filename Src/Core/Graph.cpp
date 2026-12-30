@@ -102,6 +102,7 @@ static std::vector<std::shared_ptr<TensorNode>> traverse(const Tensor& output, b
 }
 
 std::vector<std::shared_ptr<TensorNode>> topological_order(const Tensor& output) {
+  require(output.defined(), "Undefined tensor");
   return traverse(output, true);
 }
 

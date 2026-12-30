@@ -53,11 +53,12 @@ nn::TensorMap GraphModel::forward(const nn::TensorMap& inputs, bool training, ui
         guard = std::make_unique<graph::RecordingGuard>();
     const auto values = graph_->run(arguments, seed);
     nn::TensorMap result;
-    for (const auto& port : program_.outputs) {
-        auto value = values.at(port.value);
-        if (training && autocast::dtype() != DType::Float32 && value.dtype() == autocast::dtype() &&
-            port.dtype == DType::Float32)
+    for (const language::Port& port : program_.outputs) {
+        Tensor value = values.at(port.value);
+        if (autocast::dtype() != DType::Float32 && value.dtype() == autocast::dtype() &&
+            port.dtype == DType::Float32) {
             value = cast(value, DType::Float32);
+        }
         validate_tensor(port, value, backend_);
         result.emplace(port.name, training ? value : value.detach());
     }

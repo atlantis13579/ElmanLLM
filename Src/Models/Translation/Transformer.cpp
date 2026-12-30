@@ -87,7 +87,7 @@ struct TranslationTransformer::Impl {
     float embedding_scale = 1;
     bool swish = false;
     bool zero_decoder_start = false;
-    Tensor embedding, source_positions, target_positions, projection_bias;
+    Tensor embedding, source_embedding, output_projection, source_positions, target_positions, projection_bias;
     Norm source_final, target_final;
     std::vector<Block> encoder, decoder;
 
@@ -137,6 +137,24 @@ struct TranslationTransformer::Impl {
         require(integer("decoder/alibi") == 0, "ALiBi is unsupported");
         zero_decoder_start = integer("decoder/start_from_zero_embedding") != 0;
         embedding = weight("decoder/embeddings/weight", embedding_shape);
+        const std::string src_emb_key = file.tensors().count("encoder/embeddings_0/weight")
+            ? "encoder/embeddings_0/weight"
+            : (file.tensors().count("encoder/embeddings/weight") ? "encoder/embeddings/weight" : "");
+        if (!src_emb_key.empty() && file.info(src_emb_key).offset != file.info("decoder/embeddings/weight").offset) {
+            const Shape& src_emb_shape = file.info(src_emb_key).shape;
+            require(src_emb_shape.size() == 2 && src_emb_shape[1] == c.width, "invalid source token embedding");
+            c.source_vocabulary = src_emb_shape[0];
+            source_embedding = weight(src_emb_key, src_emb_shape);
+        } else {
+            c.source_vocabulary = c.vocabulary;
+            source_embedding = embedding;
+        }
+        if (file.tensors().count("decoder/projection/weight") &&
+            file.info("decoder/projection/weight").offset != file.info("decoder/embeddings/weight").offset) {
+            output_projection = weight("decoder/projection/weight", {c.vocabulary, c.width});
+        } else {
+            output_projection = embedding;
+        }
         const auto& source_shape = file.info("encoder/position_encodings/encodings").shape;
         const auto& target_shape = file.info("decoder/position_encodings/encodings").shape;
         require(source_shape.size() == 2 && target_shape.size() == 2 &&
@@ -213,13 +231,17 @@ TranslationTransformer::~TranslationTransformer() = default;
 const TranslationConfig& TranslationTransformer::config() const { return impl_->config; }
 
 TranslationMemory TranslationTransformer::encode(const std::vector<int32_t>& tokens) const {
-    const auto& c = config();
+    const TranslationConfig& c = config();
     require(!tokens.empty() && tokens.size() <= size_t(c.source_positions), "source exceeds position limit");
-    for (int32_t token : tokens) require(token >= 0 && token < c.vocabulary, "source token outside vocabulary");
-    DeviceScope owner(impl_->backend, impl_->device); graph::RecordingGuard no_grad;
+    const int src_vocab = c.source_vocabulary > 0 ? c.source_vocabulary : c.vocabulary;
+    for (int32_t token : tokens) {
+        require(token >= 0 && token < src_vocab, "source token outside vocabulary");
+    }
+    DeviceScope owner(impl_->backend, impl_->device);
+    graph::RecordingGuard no_grad;
     const int count = int(tokens.size());
-    const auto ids = Tensor::from_int_data({count}, tokens, impl_->backend);
-    auto value = reshape(select_validated_rows(impl_->embedding, ids), {1, count, c.width});
+    const Tensor ids = Tensor::from_int_data({count}, tokens, impl_->backend);
+    Tensor value = reshape(select_validated_rows(impl_->source_embedding, ids), {1, count, c.width});
     value = add(mul(value, impl_->embedding_scale), slice(impl_->source_positions, 0, 0, count));
     for (const auto& block : impl_->encoder) {
         TranslationAttention attention;
@@ -239,29 +261,34 @@ TranslationMemory TranslationTransformer::encode(const std::vector<int32_t>& tok
 }
 
 TranslationMemory TranslationTransformer::encode_batch(const std::vector<std::vector<int32_t>>& sources) const {
-    const auto& c = config();
+    const TranslationConfig& c = config();
     require(!sources.empty(), "source batch is empty");
+    const int src_vocab = c.source_vocabulary > 0 ? c.source_vocabulary : c.vocabulary;
     int length = 0;
-    for (const auto& source : sources) {
+    for (const std::vector<int32_t>& source : sources) {
         require(!source.empty() && source.size() <= size_t(c.source_positions), "source exceeds position limit");
         length = std::max(length, int(source.size()));
-        for (int32_t token : source) require(token >= 0 && token < c.vocabulary, "source token outside vocabulary");
+        for (int32_t token : source) {
+            require(token >= 0 && token < src_vocab, "source token outside vocabulary");
+        }
     }
     const int batch = int(sources.size());
+    const bool use_fp16_mask = impl_->backend != Backend::CPU && impl_->dtype == DType::Float16;
+    const float pad_penalty = use_fp16_mask ? -65504.0f : -1e9f;
     std::vector<int32_t> tokens(size_t(batch) * length, 0);
-    std::vector<float> mask(size_t(batch) * length, 0);
+    std::vector<float> mask(size_t(batch) * length, 0.0f);
     for (int row = 0; row < batch; ++row) {
         std::copy(sources[row].begin(), sources[row].end(), tokens.begin() + size_t(row) * length);
         std::fill(mask.begin() + size_t(row) * length + sources[row].size(),
-                  mask.begin() + size_t(row + 1) * length, -1e9f);
+                  mask.begin() + size_t(row + 1) * length, pad_penalty);
     }
-    DeviceScope owner(impl_->backend, impl_->device); graph::RecordingGuard no_grad;
-    const auto ids = Tensor::from_int_data({batch * length}, tokens, impl_->backend);
+    DeviceScope owner(impl_->backend, impl_->device);
+    graph::RecordingGuard no_grad;
+    const Tensor ids = Tensor::from_int_data({batch * length}, tokens, impl_->backend);
     TranslationMemory memory;
     memory.mask = Tensor::from_data({batch, 1, 1, length}, mask, impl_->backend, false,
-                                    impl_->backend != Backend::CPU && impl_->dtype == DType::Float16
-                                        ? DType::Float16 : DType::Float32);
-    auto value = reshape(select_validated_rows(impl_->embedding, ids), {batch, length, c.width});
+                                    use_fp16_mask ? DType::Float16 : DType::Float32);
+    Tensor value = reshape(select_validated_rows(impl_->source_embedding, ids), {batch, length, c.width});
     value = add(mul(value, impl_->embedding_scale), slice(impl_->source_positions, 0, 0, length));
     for (const auto& block : impl_->encoder) {
         TranslationAttention attention;
@@ -353,7 +380,7 @@ TranslationOutput TranslationTransformer::decode(const std::vector<int32_t>& tok
         value = impl_->residual_norm(value, block.ffn_out(impl_->activation(block.ffn_in(input))), block.ffn_norm);
     }
     if (c.pre_norm) value = impl_->target_final(value);
-    result.logits = cast(linear(slice(value, 1, count - 1, count), impl_->embedding,
+    result.logits = cast(linear(slice(value, 1, count - 1, count), impl_->output_projection,
                                  impl_->projection_bias), DType::Float32);
     return result;
 }
@@ -390,7 +417,7 @@ TranslationOutput TranslationTransformer::decode_prefix_batch(const std::vector<
         value = impl_->residual_norm(value, block.ffn_out(impl_->activation(block.ffn_in(input))), block.ffn_norm);
     }
     if (c.pre_norm) value = impl_->target_final(value);
-    result.logits = reshape(cast(linear(slice(value, 1, count - 1, count), impl_->embedding,
+    result.logits = reshape(cast(linear(slice(value, 1, count - 1, count), impl_->output_projection,
                                          impl_->projection_bias), DType::Float32), {batch, c.vocabulary});
     return result;
 }
@@ -428,7 +455,7 @@ TranslationOutput TranslationTransformer::decode_batch(const std::vector<int32_t
         value = impl_->residual_norm(value, block.ffn_out(impl_->activation(block.ffn_in(input))), block.ffn_norm);
     }
     if (c.pre_norm) value = impl_->target_final(value);
-    result.logits = reshape(cast(linear(value, impl_->embedding, impl_->projection_bias), DType::Float32),
+    result.logits = reshape(cast(linear(value, impl_->output_projection, impl_->projection_bias), DType::Float32),
                             {batch, c.vocabulary});
     return result;
 }

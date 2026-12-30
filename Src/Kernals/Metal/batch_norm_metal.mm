@@ -9,7 +9,10 @@ Tensor lower_batch_norm(Graph m, const Operands& inputs, const KernelParams& p) 
   b = m.float_work(b);
   c = m.float_work(c);
   Shape dims = shape(p, 0);
-  NSArray<NSNumber*>* const channel = @[ @1, dims[1], @1, @1 ];
+  NSMutableArray<NSNumber*>* channel = [NSMutableArray arrayWithCapacity:dims.count];
+  for (NSUInteger axis = 0; axis < dims.count; ++axis) {
+    [channel addObject:(axis == 1 ? dims[1] : @1)];
+  }
   Tensor mean = m.reshape(b, channel), variance = m.reshape(c, channel);
   return m.mul(m.sub(a, mean), m.rsqrt(m.add(variance, m.number(attribute_float(p, 0)))));
 }

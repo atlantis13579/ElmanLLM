@@ -47,8 +47,15 @@ __global__ void mean_rows_cuda(uint32_t* out, const uint32_t* a, KernelParams p,
     }
   }
   __syncthreads();
-  for (int offset = 1; offset < 32; offset <<= 1) value += __shfl_down_sync(0xffffffff, value, offset);
-  if (row < p.output_count() && lane == 0 && (!shared_row || warp == 0)) WRITE_OUTPUT(row, value * factor);
+  const int total_threads = width * int(blockDim.y);
+  const unsigned mask = total_threads < 32 ? ((1u << total_threads) - 1u) : 0xffffffffu;
+  const int lanes = width < 32 ? width : 32;
+  for (int offset = 1; offset < lanes; offset <<= 1) {
+    value += __shfl_down_sync(mask, value, offset, lanes);
+  }
+  if (row < p.output_count() && lane == 0 && (!shared_row || warp == 0)) {
+    WRITE_OUTPUT(row, value * factor);
+  }
 }
 __global__ void kernel_mean_cuda(uint32_t* out, const uint32_t* a,
                                  const uint32_t* b, const uint32_t* c,

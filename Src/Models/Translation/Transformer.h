@@ -34,7 +34,7 @@ struct TranslationCandidates {
 };
 
 struct TranslationConfig {
-    int width = 0, vocabulary = 0, encoder_layers = 0, decoder_layers = 0;
+    int width = 0, vocabulary = 0, source_vocabulary = 0, encoder_layers = 0, decoder_layers = 0;
     int encoder_heads = 0, decoder_heads = 0, source_positions = 0, target_positions = 0;
     bool pre_norm = false;
 };

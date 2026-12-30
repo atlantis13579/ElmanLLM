@@ -12,8 +12,16 @@
 
 namespace elman {
 namespace {
+const char* qwen35_template_text =
+#include "Text/Qwen35ChatTemplate.inc"
+;
+const char* deepseek_template_text =
+#include "Text/DeepSeekChatTemplate.inc"
+;
 void require(bool condition, const std::string& message) {
-    if (!condition) throw std::invalid_argument("HF tokenizer: " + message);
+    if (!condition) {
+        throw std::invalid_argument("HF tokenizer: " + message);
+    }
 }
 uint64_t pair_key(int32_t left, int32_t right) {
     return (uint64_t(uint32_t(left)) << 32) | uint32_t(right);
@@ -52,22 +60,37 @@ HuggingFaceTokenizer::HuggingFaceTokenizer(const std::string& directory) {
     Json definition = Json::read((root / "tokenizer.json").string());
     Json config = Json::read((root / "tokenizer_config.json").string());
     require(definition.at("version").string() == "1.0", "unsupported tokenizer format version");
-    require(definition.at("normalizer").at("type").string() == "NFC", "only NFC normalization is supported");
+    if (!definition.contains("normalizer") || definition.at("normalizer").is_null()) {
+        normalize_ = false;
+    } else {
+        require(definition.at("normalizer").at("type").string() == "NFC", "only NFC normalization is supported");
+        normalize_ = true;
+    }
     const Json& pre = definition.at("pre_tokenizer");
-    require(pre.at("type").string() == "Sequence" && pre.at("pretokenizers").array().size() == 2,
-            "expected regex Split followed by ByteLevel");
-    const Json& split = pre.at("pretokenizers").at(0);
-    const Json& byte_level = pre.at("pretokenizers").at(1);
-    require(split.at("type").string() == "Split" && split.at("behavior").string() == "Isolated" &&
-            !split.bool_or("invert", false), "unsupported Split behavior");
-    require(byte_level.at("type").string() == "ByteLevel" && !byte_level.bool_or("add_prefix_space", true) &&
-            !byte_level.bool_or("use_regex", true), "unsupported ByteLevel preprocessing");
+    if (pre.at("type").string() == "ByteLevel") {
+        require(!pre.bool_or("add_prefix_space", true), "unsupported ByteLevel prefix space");
+        if (pre.bool_or("use_regex", true)) {
+            splitters_.emplace_back(
+                R"('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+)");
+        }
+    } else {
+        require(pre.at("type").string() == "Sequence" && pre.at("pretokenizers").array().size() >= 2,
+                "expected regex Split sequence followed by ByteLevel");
+        const Json::Array& stages = pre.at("pretokenizers").array();
+        for (size_t i = 0; i + 1 < stages.size(); ++i) {
+            const Json& split = stages[i];
+            require(split.at("type").string() == "Split" &&
+                    (split.at("behavior").string() == "Isolated" || split.at("behavior").string() == "Removed") &&
+                    !split.bool_or("invert", false), "unsupported Split behavior");
+            const std::string pattern = split.at("pattern").at("Regex").string();
+            splitters_.emplace_back(pattern);
+        }
+        const Json& byte_level = stages.back();
+        require(byte_level.at("type").string() == "ByteLevel" && !byte_level.bool_or("add_prefix_space", true) &&
+                !byte_level.bool_or("use_regex", true), "unsupported ByteLevel preprocessing");
+    }
     require(definition.at("post_processor").at("type").string() == "ByteLevel" &&
             definition.at("decoder").at("type").string() == "ByteLevel", "unsupported postprocessor or decoder");
-    const std::string pattern = split.at("pattern").at("Regex").string();
-    const std::string qwen_pattern = R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
-    require(pattern == qwen_pattern, "unsupported pretokenizer expression");
-    splitter_ = std::make_unique<UnicodeRegexSplit>(pattern);
     const Json& model = definition.at("model");
     require(model.at("type").string() == "BPE" && model.at("dropout").is_null() && model.at("unk_token").is_null() &&
             model.string_or("continuing_subword_prefix", "").empty() && model.string_or("end_of_word_suffix", "").empty() &&
@@ -138,34 +161,74 @@ HuggingFaceTokenizer::HuggingFaceTokenizer(const std::string& directory) {
     require((!add_bos_ || bos_ >= 0) && (!add_eos_ || eos_ >= 0), "missing configured BOS/EOS token");
     bos_token_ = token_content(config, "bos_token");
     chat_template_ = config.string_or("chat_template", "");
+    if (chat_template_ == qwen35_template_text) {
+        qwen35_chat_ = true;
+    } else if (chat_template_ != deepseek_template_text &&
+               chat_template_.find("<|im_start|>") != std::string::npos &&
+               chat_template_.find("<|im_end|>") != std::string::npos) {
+        chatml_chat_ = true;
+    }
+    if (qwen35_chat_ || chatml_chat_) {
+        auto im_end = added_text.find("<|im_end|>");
+        if (im_end != added_text.end() &&
+            std::find(stop_ids_.begin(), stop_ids_.end(), im_end->second) == stop_ids_.end()) {
+            stop_ids_.push_back(im_end->second);
+        }
+    }
     require(!config.bool_or("clean_up_tokenization_spaces", false), "tokenization cleanup is unsupported");
 }
 
 void HuggingFaceTokenizer::ordinary(const std::string& text, std::vector<int32_t>& result) const {
-    if (text.empty()) return;
-    for (const std::string& piece : splitter_->split(normalize_ ? normalize_nfc(text) : text)) {
+    if (text.empty()) {
+        return;
+    }
+    std::vector<std::string> pieces{normalize_ ? normalize_nfc(text) : text};
+    for (const UnicodeRegexSplit& splitter : splitters_) {
+        std::vector<std::string> next;
+        for (const std::string& piece : pieces) {
+            std::vector<std::string> sub = splitter.split(piece);
+            next.insert(next.end(), sub.begin(), sub.end());
+        }
+        pieces = std::move(next);
+    }
+    for (const std::string& piece : pieces) {
         std::vector<int32_t> ids = bpe_.encode(piece, false);
         result.insert(result.end(), ids.begin(), ids.end());
     }
 }
 
-std::vector<int32_t> HuggingFaceTokenizer::encode(const std::string& text, bool add_special_tokens) const {
-    std::vector<int32_t> result;
-    if (add_special_tokens && add_bos_) result.push_back(bos_);
-    size_t begin = 0, position = 0;
+void HuggingFaceTokenizer::encode_template_piece(const std::string& text, std::vector<int32_t>& result) const {
+    size_t begin = 0;
+    size_t position = 0;
     while (position < text.size()) {
         const AddedToken* match = nullptr;
-        for (const HuggingFaceTokenizer::AddedToken& token : added_)
-            if (text.compare(position, token.text.size(), token.text) == 0 && (!match || token.text.size() > match->text.size()))
+        for (const HuggingFaceTokenizer::AddedToken& token : added_) {
+            if (text.compare(position, token.text.size(), token.text) == 0 &&
+                (!match || token.text.size() > match->text.size())) {
                 match = &token;
-        if (!match) { ++position; continue; }
+            }
+        }
+        if (!match) {
+            ++position;
+            continue;
+        }
         ordinary(text.substr(begin, position - begin), result);
         result.push_back(match->id);
         position += match->text.size();
         begin = position;
     }
     ordinary(text.substr(begin), result);
-    if (add_special_tokens && add_eos_) result.push_back(eos_);
+}
+
+std::vector<int32_t> HuggingFaceTokenizer::encode(const std::string& text, bool add_special_tokens) const {
+    std::vector<int32_t> result;
+    if (add_special_tokens && add_bos_) {
+        result.push_back(bos_);
+    }
+    encode_template_piece(text, result);
+    if (add_special_tokens && add_eos_) {
+        result.push_back(eos_);
+    }
     return result;
 }
 
@@ -228,9 +291,11 @@ void HuggingFaceTokenizer::import_gguf(const GgufFile& file) {
     auto flag = [&](const char* name) { const auto item = file.numbers().find(name); return item != file.numbers().end() && item->second != 0; };
     add_bos_ = flag("tokenizer.ggml.add_bos_token"); add_eos_ = flag("tokenizer.ggml.add_eos_token");
     require((!add_bos_ || bos_ >= 0) && (!add_eos_ || eos_ >= 0), "Missing GGUF BOS/EOS token");
-    normalize_ = false; qwen35_chat_ = true;
+    normalize_ = false;
+    qwen35_chat_ = true;
     chat_template_ = file.strings().at("tokenizer.chat_template");
-    splitter_ = std::make_unique<UnicodeRegexSplit>(
+    splitters_.clear();
+    splitters_.emplace_back(
         R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)");
 }
 

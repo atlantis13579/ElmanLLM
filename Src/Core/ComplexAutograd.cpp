@@ -102,9 +102,9 @@ Tensor complex_binary(const std::string& operation, const Tensor& left, const Te
             if (left.requires_grad()) dx = where(eq(y, constant(y, 0)), constant(x, 0),
                 mul(g, conj(mul(y, pow(x, sub(y, 1.))))));
             if (right.requires_grad()) {
-                // The complex exponent derivative masks zero bases for nonnegative real exponents.
-                const Tensor nonnegative = ge(real(y), Tensor::zeros({}, y.backend(), false, complex_component_dtype(y.dtype())));
-                dy = where(logical_and(eq(x, constant(x, 0)), nonnegative), constant(x, 0),
+                // The complex exponent derivative masks zero bases for strictly positive real exponents.
+                const Tensor positive_real = gt(real(y), Tensor::zeros({}, y.backend(), false, complex_component_dtype(y.dtype())));
+                dy = where(logical_and(eq(x, constant(x, 0)), positive_real), constant(x, 0),
                            mul(g, conj(mul(pow(x, y), log(x)))));
             }
         }

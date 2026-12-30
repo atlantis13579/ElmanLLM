@@ -246,7 +246,7 @@ Json ImageService::progress(std::string_view id, int after_preview_step, bool sk
     const Job idle;
     const Job& status = found == jobs_.end() ? idle : found->second;
     const double fraction = status.steps ? double(status.completed_steps) / status.steps : 0;
-    const bool send_preview = !skip_image && status.preview_step > after_preview_step;
+    const bool send_preview = !id.empty() && !skip_image && status.preview_step > after_preview_step;
     return Json::Object{{"progress", fraction}, {"eta_relative", Json{}},
         {"current_image", send_preview ? Json(status.preview) : Json{}}, {"preview_step", status.preview_step},
         {"textinfo", status.status.empty() ? Json{} : Json(status.status)},

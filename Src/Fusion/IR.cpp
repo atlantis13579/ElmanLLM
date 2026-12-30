@@ -78,7 +78,12 @@ bool analyze(const Graph& graph, Schedule& result) {
     result = {};
     if (graph.values.empty() || graph.values.size() > 160 || graph.bindings.size() > 96 || graph.parameters.size() > 96) return false;
     for (const Value& v : graph.values) {
-        if (elements(v.shape) > elements(result.domain) || v.shape.size() > result.domain.size()) result.domain = v.shape;
+        const size_t value_elements = elements(v.shape);
+        const size_t domain_elements = elements(result.domain);
+        if (value_elements > domain_elements ||
+            (value_elements == domain_elements && v.shape.size() > result.domain.size())) {
+            result.domain = v.shape;
+        }
         result.reduction |= is_reduction(v.op);
         result.vectorized_lanes |= is_reduction(v.op) && v.slot==int(ReductionOrder::Vector4Warp32);
     }

@@ -179,7 +179,9 @@ public:
                (submitted_.size() > 16 || submitted_.front().status >= MTLCommandBufferStatusCompleted)) {
             id<MTLCommandBuffer> previous = submitted_.front();
             submitted_.pop_front();
-            if (previous == last_ && previous.status == MTLCommandBufferStatusError) last_ = nil;
+            if (previous == last_) {
+                last_ = nil;
+            }
             wait_command(previous);
         }
         return last_;
@@ -218,7 +220,7 @@ public:
                              std::forward_as_tuple(graph_device_, key, has_samples));
         try { plans_.emplace(key, cached_.begin()); }
         catch (...) { cached_.pop_front(); throw; }
-        constexpr size_t limit = 128;
+        constexpr size_t limit = 512;
         if (plans_.size() > limit) {
             plans_.erase(cached_.back().first);
             cached_.pop_back();
@@ -241,14 +243,73 @@ void validate_shape(const BufferPtr& buffer, int rank, const KernelParams& p, in
     if (count != buffer->count) throw std::invalid_argument("Metal tensor descriptor size mismatch");
 }
 
-MPSGraphTensorData* tensor_data(const BufferPtr& buffer, MPSShape* dims) {
+MPSGraphTensorData* tensor_data_input(id<MTLDevice> device, MPSCommandBuffer* command,
+                                      const BufferPtr& buffer, MPSShape* dims) {
     const MetalBuffer& owner = storage_for(buffer);
     const MPSDataType type = metal::storage_type(buffer->dtype);
     const size_t offset = offset_for(buffer, owner);
-    if (!offset) return [[MPSGraphTensorData alloc] initWithMTLBuffer:owner.storage shape:dims dataType:type];
-    MPSNDArrayDescriptor* descriptor = [MPSNDArrayDescriptor descriptorWithDataType:type shape:dims];
-    MPSNDArray* array = [[MPSNDArray alloc] initWithBuffer:owner.storage offset:offset descriptor:descriptor];
-    return [[MPSGraphTensorData alloc] initWithMPSNDArray:array];
+    if (offset == 0) {
+        return [[MPSGraphTensorData alloc] initWithMTLBuffer:owner.storage shape:dims dataType:type];
+    }
+    if ((offset & 15u) == 0) {
+        MPSNDArrayDescriptor* descriptor = [MPSNDArrayDescriptor descriptorWithDataType:type shape:dims];
+        MPSNDArray* array = [[MPSNDArray alloc] initWithBuffer:owner.storage offset:offset descriptor:descriptor];
+        return [[MPSGraphTensorData alloc] initWithMPSNDArray:array];
+    }
+    id<MTLBuffer> staged = [device newBufferWithLength:std::max(buffer->bytes, size_t(16))
+                                               options:MTLResourceStorageModeShared];
+    if (!staged) {
+        throw AllocationFailure("Cannot allocate aligned Metal staging buffer");
+    }
+    if (buffer->bytes > 0) {
+        id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+        [blit copyFromBuffer:owner.storage sourceOffset:offset toBuffer:staged destinationOffset:0 size:buffer->bytes];
+        [blit endEncoding];
+    }
+    return [[MPSGraphTensorData alloc] initWithMTLBuffer:staged shape:dims dataType:type];
+}
+
+struct OutputBinding {
+    MPSGraphTensorData* data = nil;
+    id<MTLBuffer> staged = nil;
+    id<MTLBuffer> target = nil;
+    size_t offset = 0;
+    size_t bytes = 0;
+};
+
+OutputBinding bind_output_tensor(id<MTLDevice> device, const BufferPtr& buffer, MPSShape* dims) {
+    const MetalBuffer& owner = storage_for(buffer);
+    const MPSDataType type = metal::storage_type(buffer->dtype);
+    const size_t offset = offset_for(buffer, owner);
+    OutputBinding binding;
+    binding.target = owner.storage;
+    binding.offset = offset;
+    binding.bytes = buffer->bytes;
+    if (offset == 0) {
+        binding.data = [[MPSGraphTensorData alloc] initWithMTLBuffer:owner.storage shape:dims dataType:type];
+        return binding;
+    }
+    if ((offset & 15u) == 0) {
+        MPSNDArrayDescriptor* descriptor = [MPSNDArrayDescriptor descriptorWithDataType:type shape:dims];
+        MPSNDArray* array = [[MPSNDArray alloc] initWithBuffer:owner.storage offset:offset descriptor:descriptor];
+        binding.data = [[MPSGraphTensorData alloc] initWithMPSNDArray:array];
+        return binding;
+    }
+    binding.staged = [device newBufferWithLength:std::max(buffer->bytes, size_t(16))
+                                         options:MTLResourceStorageModeShared];
+    if (!binding.staged) {
+        throw AllocationFailure("Cannot allocate aligned Metal output staging buffer");
+    }
+    binding.data = [[MPSGraphTensorData alloc] initWithMTLBuffer:binding.staged shape:dims dataType:type];
+    return binding;
+}
+
+void flush_output_binding(MPSCommandBuffer* command, const OutputBinding& binding) {
+    if (binding.staged && binding.bytes > 0) {
+        id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+        [blit copyFromBuffer:binding.staged sourceOffset:0 toBuffer:binding.target destinationOffset:binding.offset size:binding.bytes];
+        [blit endEncoding];
+    }
 }
 
 struct MetalEvent final : detail::EventState {
@@ -325,7 +386,12 @@ void clear_metal(const BufferPtr& buffer) {
 void upload_raw_metal(const BufferPtr& buffer, const std::vector<uint8_t>& values) {
     fusion::access(buffer);
     storage_for(buffer);
-    if (values.empty()) return;
+    if (values.size() != buffer->bytes) {
+        throw std::invalid_argument("Metal raw upload byte count mismatch");
+    }
+    if (values.empty()) {
+        return;
+    }
     @autoreleasepool {
         MetalContext& state = context();
         std::lock_guard<std::mutex> lock(state.mutex);
@@ -432,16 +498,20 @@ void dispatch_metal(const std::string& op, const BufferPtr& output,
             [encoder endEncoding];
         } else {
             const Plan& plan = state.plan(op, p, samples != nullptr);
+            MPSCommandBuffer* command = state.buffer();
             NSMutableArray<MPSGraphTensorData*>* feeds = [NSMutableArray arrayWithCapacity:plan.count];
             for (size_t i = 0; i < plan.count; ++i) {
                 const int slot = plan.slots[i];
-                if (slot < 0)
-                    [feeds addObject:[[MPSGraphTensorData alloc] initWithMTLBuffer:storage_for(samples).storage
-                        shape:metal::shape(p) dataType:MPSDataTypeFloat32]];
-                else [feeds addObject:tensor_data(inputs[slot], metal::storage_shape(p, slot))];
+                if (slot < 0) {
+                    [feeds addObject:tensor_data_input(state.device, command, samples, metal::shape(p))];
+                } else {
+                    [feeds addObject:tensor_data_input(state.device, command, inputs[slot], metal::storage_shape(p, slot))];
+                }
             }
-            [plan.executable encodeToCommandBuffer:state.buffer() inputsArray:feeds
-                                     resultsArray:@[tensor_data(output, metal::storage_shape(p))] executionDescriptor:nil];
+            OutputBinding out_binding = bind_output_tensor(state.device, output, metal::storage_shape(p));
+            [plan.executable encodeToCommandBuffer:command inputsArray:feeds
+                                     resultsArray:@[out_binding.data] executionDescriptor:nil];
+            flush_output_binding(command, out_binding);
         }
         state.encoded();
     }
@@ -460,15 +530,25 @@ void fusion::encode_metal(MPSGraphExecutable* executable, const std::vector<Buff
         outputs.size() != executable.targetTensors.count)
         throw std::invalid_argument("Metal fusion binding count mismatch");
     @autoreleasepool {
-        NSMutableArray<MPSGraphTensorData*>* feeds = [NSMutableArray arrayWithCapacity:inputs.size()];
-        NSMutableArray<MPSGraphTensorData*>* results = [NSMutableArray arrayWithCapacity:outputs.size()];
-        for (size_t i = 0; i < inputs.size(); ++i)
-            [feeds addObject:tensor_data(inputs[i], executable.feedTensors[i].shape)];
-        for (size_t i = 0; i < outputs.size(); ++i)
-            [results addObject:tensor_data(outputs[i], executable.targetTensors[i].shape)];
         MetalContext& state = context();
         std::lock_guard<std::mutex> lock(state.mutex);
-        [executable encodeToCommandBuffer:state.buffer() inputsArray:feeds resultsArray:results executionDescriptor:nil];
+        MPSCommandBuffer* command = state.buffer();
+        NSMutableArray<MPSGraphTensorData*>* feeds = [NSMutableArray arrayWithCapacity:inputs.size()];
+        NSMutableArray<MPSGraphTensorData*>* results = [NSMutableArray arrayWithCapacity:outputs.size()];
+        std::vector<OutputBinding> bindings;
+        bindings.reserve(outputs.size());
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            [feeds addObject:tensor_data_input(state.device, command, inputs[i], executable.feedTensors[i].shape)];
+        }
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            OutputBinding binding = bind_output_tensor(state.device, outputs[i], executable.targetTensors[i].shape);
+            [results addObject:binding.data];
+            bindings.push_back(binding);
+        }
+        [executable encodeToCommandBuffer:command inputsArray:feeds resultsArray:results executionDescriptor:nil];
+        for (const OutputBinding& binding : bindings) {
+            flush_output_binding(command, binding);
+        }
         state.encoded();
     }
 }

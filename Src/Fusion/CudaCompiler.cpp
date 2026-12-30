@@ -13,9 +13,11 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 namespace elman::fusion {
 namespace {
+std::mutex disk_cache_mutex;
 void driver(CUresult status, const char* action) {
     if (status == CUDA_SUCCESS) return;
     const char* message = nullptr; cuGetErrorString(status,&message);
@@ -30,12 +32,35 @@ std::string fingerprint(const std::string& text) {
     std::ostringstream s; s << std::hex << std::setfill('0') << std::setw(16) << a << std::setw(16) << b; return s.str();
 }
 std::string read(const std::filesystem::path& path) {
-    std::ifstream in(path,std::ios::binary); if (!in) return {};
-    return std::string(std::istreambuf_iterator<char>(in),{});
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return {};
+    }
+    return std::string(std::istreambuf_iterator<char>(in), {});
 }
 void write(const std::filesystem::path& path, const std::string& text) {
-    std::ofstream out(path,std::ios::binary|std::ios::trunc);
-    if (!out || !out.write(text.data(),std::streamsize(text.size()))) throw std::runtime_error("Cannot write fusion cache: "+path.string());
+    const size_t tid = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    const std::filesystem::path temporary = path.string() + ".tmp." + std::to_string(tid);
+    {
+        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+        if (!out || !out.write(text.data(), std::streamsize(text.size()))) {
+            std::error_code ignored;
+            std::filesystem::remove(temporary, ignored);
+            throw std::runtime_error("Cannot write fusion cache: " + path.string());
+        }
+    }
+    std::error_code error;
+    std::filesystem::rename(temporary, path, error);
+    if (error) {
+        std::filesystem::remove(path, error);
+        error.clear();
+        std::filesystem::rename(temporary, path, error);
+        if (error) {
+            std::error_code ignored;
+            std::filesystem::remove(temporary, ignored);
+            throw std::runtime_error("Cannot commit fusion cache: " + path.string());
+        }
+    }
 }
 struct Program {
     nvrtcProgram handle = nullptr;
@@ -81,20 +106,49 @@ static std::shared_ptr<Executable> compile_source(const std::string& source, con
     const std::filesystem::path code=base.string()+".cu", meta=base.string()+".key", binary=base.string()+".ptx", checksum=base.string()+".hash";
     // Source equality and artifact hashes reject collisions, incomplete writes, and damaged caches.
     std::string ptx;
-    if (read(meta)==contract && read(code)==source) { ptx=read(binary); if (ptx.empty() || read(checksum)!=fingerprint(ptx)) ptx.clear(); }
-    if (!ptx.empty()) ++stats.cache_hits;
-    else {
+    {
+        std::lock_guard<std::mutex> lock(disk_cache_mutex);
+        if (read(meta) == contract && read(code) == source) {
+            ptx = read(binary);
+            if (ptx.empty() || read(checksum) != fingerprint(ptx)) {
+                ptx.clear();
+            }
+        }
+    }
+    if (!ptx.empty()) {
+        ++stats.cache_hits;
+    } else {
         Program program;
         rtc(nvrtcCreateProgram(&program.handle,source.c_str(),"elman_generated.cu",0,nullptr,nullptr),"Create fusion program");
         const char* flags[]{architecture.c_str(),"--std=c++17","--fmad=false","--ftz=false","--prec-div=true","--prec-sqrt=true"};
         const nvrtcResult status=nvrtcCompileProgram(program.handle,6,flags);
         size_t length=0; rtc(nvrtcGetProgramLogSize(program.handle,&length),"Get fusion compiler log size");
-        std::string log(length,'\0'); if(length) rtc(nvrtcGetProgramLog(program.handle,log.data()),"Get fusion compiler log");
-        write(code,source); write(base.string()+".log",log);
-        if(status!=NVRTC_SUCCESS) { module->rejected=true; module->diagnostic=log; ++stats.compile_failures; cache.emplace(key,module); return module; }
-        rtc(nvrtcGetPTXSize(program.handle,&length),"Get generated PTX size"); ptx.resize(length);
+        std::string log(length,'\0');
+        if (length) {
+            rtc(nvrtcGetProgramLog(program.handle,log.data()),"Get fusion compiler log");
+        }
+        {
+            std::lock_guard<std::mutex> lock(disk_cache_mutex);
+            write(code, source);
+            write(base.string() + ".log", log);
+        }
+        if (status != NVRTC_SUCCESS) {
+            module->rejected = true;
+            module->diagnostic = log;
+            ++stats.compile_failures;
+            cache.emplace(key, module);
+            return module;
+        }
+        rtc(nvrtcGetPTXSize(program.handle,&length),"Get generated PTX size");
+        ptx.resize(length);
         rtc(nvrtcGetPTX(program.handle,ptx.data()),"Get generated PTX");
-        write(binary,ptx); write(checksum,fingerprint(ptx)); write(meta,contract); ++stats.compiled;
+        {
+            std::lock_guard<std::mutex> lock(disk_cache_mutex);
+            write(binary, ptx);
+            write(checksum, fingerprint(ptx));
+            write(meta, contract);
+        }
+        ++stats.compiled;
     }
     driver(cuModuleLoadData(&module->module,ptx.c_str()),"Load generated fusion module");
     driver(cuModuleGetFunction(&module->function,module->module,"fused"),"Get generated fusion function");

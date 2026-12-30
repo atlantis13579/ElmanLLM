@@ -114,28 +114,35 @@ std::unique_ptr<Module> create_layer(const std::string& type, const Json& c,
 GraphModule::GraphModule(const language::Program& program, Backend backend,
                          uint32_t& seed)
     : backend_(backend) {
-  for (const auto& port : program.inputs) inputs_.push_back(port.value);
-  for (const auto& port : program.outputs) outputs_.push_back(port.value);
-  for (const auto& operation : program.nodes) {
+  for (const language::Port& port : program.inputs) {
+    inputs_.push_back(port.value);
+  }
+  for (const language::Port& port : program.outputs) {
+    outputs_.push_back(port.value);
+  }
+  for (const language::Node& operation : program.nodes) {
     Node node;
     node.name = operation.name;
     node.type = operation.operation;
     node.config = operation.attributes;
     node.inputs = operation.inputs;
     node.outputs = operation.outputs;
-    if (node.type != "__contract")
+    if (node.type != "__contract") {
       validate_operation(node.type, node.config, node.inputs.size(), node.outputs.size());
-    if (auto module = create_layer(node.type, node.config, backend, seed)) {
+    }
+    if (std::unique_ptr<Module> module = create_layer(node.type, node.config, backend, seed)) {
       node.module = &register_module(node.name, std::move(module));
+    } else if (node.type != "__contract") {
+      node.executor = resolve_operation(node.type);
     }
     nodes_.push_back(std::move(node));
   }
-  for (const auto& node : nodes_) {
-    for (const auto& input : node.inputs) {
+  for (const Node& node : nodes_) {
+    for (const std::string& input : node.inputs) {
       ++readers_[input];
     }
   }
-  for (const auto& output : outputs_) {
+  for (const std::string& output : outputs_) {
     ++readers_[output];
   }
 }
@@ -172,8 +179,8 @@ TensorMap GraphModule::run(const TensorMap& inputs, uint32_t seed) {
         result.push_back(
             (*node.module)(operands.empty() ? Tensor{} : operands[0], operation_seed(seed, ordinal++)));
       } else {
-        result = execute_operation(node.type, operands, node.config, backend_,
-                                   operation_seed(seed, ordinal++), training());
+        result = node.executor(operands, node.config, backend_,
+                               operation_seed(seed, ordinal++), training());
       }
       if (training() && node.type != "causal_mask") {
         for (const Tensor& output : result) {

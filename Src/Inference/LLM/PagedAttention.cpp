@@ -3,6 +3,7 @@
 #include "Core/Graph.h"
 #include "Core/Memory.h"
 #include "Kernals/paged_attention.h"
+#include <array>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -20,11 +21,28 @@ struct MapValidation {
     bool contiguous = false;
     int length = -1;
 };
-thread_local MapValidation validated_map;
-void remember(const BufferPtr& buffer, int slots, bool contiguous, int length) { validated_map = {buffer, buffer->version, slots, contiguous, length}; }
+constexpr size_t kValidatedMapSlots = 16;
+thread_local std::array<MapValidation, kValidatedMapSlots> validated_maps;
+thread_local size_t next_validated_map = 0;
+
+void remember(const BufferPtr& buffer, int slots, bool contiguous, int length) {
+    for (MapValidation& entry : validated_maps) {
+        if (entry.buffer.lock() == buffer) {
+            entry = {buffer, buffer->version, slots, contiguous, length};
+            return;
+        }
+    }
+    validated_maps[next_validated_map] = {buffer, buffer->version, slots, contiguous, length};
+    next_validated_map = (next_validated_map + 1) % kValidatedMapSlots;
+}
+
 bool validate_map(const BufferPtr& buffer, int slots, int length) {
-    if (validated_map.buffer.lock() == buffer && validated_map.version == buffer->version && validated_map.slots == slots && validated_map.length == length)
-        return validated_map.contiguous;
+    for (const MapValidation& entry : validated_maps) {
+        if (entry.buffer.lock() == buffer && entry.version == buffer->version &&
+            entry.slots == slots && entry.length == length) {
+            return entry.contiguous;
+        }
+    }
     bool contiguous = length > 0;
     int first = 0, index = 0;
     for (int32_t value : backend_download_int(buffer)) {

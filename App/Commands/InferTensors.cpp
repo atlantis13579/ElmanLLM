@@ -39,12 +39,17 @@ int infer_tensors_command(int argc, char** argv) {
   const bool keras = extension == ".keras" || extension == ".h5" || extension == ".hdf5";
   const bool scripted = extension == ".pt" || extension == ".pth" || extension == ".torchscript" || extension == ".ptc";
   const bool saved = extension == ".pb" || std::filesystem::is_directory(model);
-  const bool graph = tflite || keras || saved || scripted || (std::filesystem::path(model).extension() != ".graph" && Json::read(model).at("format").string() == "elman.graph");
-  if (!saved && !signature.empty()) throw std::invalid_argument("--signature requires a TensorFlow SavedModel");
-  if (!graph && checkpoint.empty())
+  const bool graph = tflite || keras || saved || scripted ||
+                     (extension != ".graph" && Json::read(model).string_or("format", "") == "elman.graph");
+  if (!saved && !signature.empty()) {
+    throw std::invalid_argument("--signature requires a TensorFlow SavedModel");
+  }
+  if (!graph && extension != ".graph" && checkpoint.empty()) {
     throw std::invalid_argument("Built-in models require --checkpoint");
-  if (graph && !checkpoint.empty())
+  }
+  if (graph && !checkpoint.empty()) {
     throw std::invalid_argument("Graph models specify their own initializers");
+  }
   const int device = current_device(backend);
   InferenceSession session = tflite ? load_tflite_session(model, backend, device) :
                  keras ? load_keras_session(model, backend, device) :

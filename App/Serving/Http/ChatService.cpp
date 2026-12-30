@@ -199,6 +199,10 @@ struct ChatService::Impl {
         if (std::filesystem::exists(path)) {
             Json generation = Json::read(path.string());
             defaults.sampling.temperature = generation.number_or("temperature", 1);
+            if (defaults.sampling.temperature == 0.0) {
+                defaults.do_sample = false;
+                defaults.sampling.temperature = 1.0;
+            }
             defaults.sampling.top_k = generation.int_or("top_k", 0);
             defaults.sampling.top_p = generation.number_or("top_p", 1);
             defaults.sampling.repetition_penalty = generation.number_or("repetition_penalty", 1);

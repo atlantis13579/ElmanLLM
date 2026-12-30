@@ -118,9 +118,12 @@ Tensor sample(const Transformer& model, const Tensor& noise, const Tensor& promp
     if (cfg) {
       velocity = guided_velocity(model.predict(img, empty_prompt, time, ip, tp, {}, ref, rp), velocity, guidance);
     }
-    img = flow_step(img, velocity, schedule[i], schedule[i + 1]);
+    const Tensor current_img = img;
+    img = flow_step(current_img, velocity, schedule[i], schedule[i + 1]);
     if (options.on_step) {
-      options.on_step(i + 1, token_image(img, s[2], s[3]));
+      // Decode the clean endpoint estimate x_0 = x_t - t * v_t for live previews.
+      const Tensor predicted_clean = flow_step(current_img, velocity, schedule[i], 0.0f);
+      options.on_step(i + 1, token_image(predicted_clean, s[2], s[3]));
     }
   }
   return token_image(img, s[2], s[3]);

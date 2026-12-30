@@ -50,6 +50,12 @@ Tensor TextEncoder::encode(const Tensor& ids, const Tensor& mask) const {
         throw std::invalid_argument("FLUX.2 token ID is outside the vocabulary");
       }
     }
+  } else {
+    for (int32_t token : ids.int_data()) {
+      if (token < 0 || token >= vocab_) {
+        throw std::invalid_argument("FLUX.2 token ID is outside the vocabulary");
+      }
+    }
   }
   LocalFunction read{[&](const std::string& name, const Shape& shape) {
     const std::string key = prefix_ + name;
@@ -62,18 +68,18 @@ Tensor TextEncoder::encode(const Tensor& ids, const Tensor& mask) const {
   const int length = s[1], qwidth = heads_ * dimension_, kvwidth = kv_heads_ * dimension_;
   Tensor flat = reshape(cast(ids, DType::Int32), {-1});
   Tensor hidden = reshape(index_select(read("embed_tokens.weight", {vocab_, width_}), 0, flat), {s[0], length, width_});
-  std::vector<float> angles(size_t(length) * dimension_);
-  for (int pos = 0; pos < length; ++pos) {
-    for (int i = 0; i < dimension_; ++i) {
-      angles[size_t(pos) * dimension_ + i] = float(pos * std::pow(theta_, -2.0 * (i % (dimension_ / 2)) / dimension_));
-    }
-  }
-  Tensor phase = Tensor::from_data({1, 1, length, dimension_}, angles, ids.backend());
-  Tensor cs = cast(cos(phase), dtype_), sn = cast(sin(phase), dtype_);
   Tensor valid = cast(mask, DType::Float32);
-  Tensor padding = reshape(mul(sub(valid, 1.0), std::numeric_limits<float>::max()), {s[0], 1, 1, length});
-  Tensor visible = reshape(gt(cumsum(valid, 1), Tensor::zeros({}, ids.backend())), {s[0], 1, length, 1});
   Tensor zero = Tensor::zeros({}, ids.backend());
+  Tensor cumulative_pos = maximum(sub(cumsum(valid, 1), 1.0), zero);
+  std::vector<float> inv_freq(static_cast<size_t>(dimension_));
+  for (int i = 0; i < dimension_; ++i) {
+    inv_freq[static_cast<size_t>(i)] = float(std::pow(theta_, -2.0 * (i % (dimension_ / 2)) / dimension_));
+  }
+  Tensor freq = Tensor::from_data({1, 1, 1, dimension_}, inv_freq, ids.backend());
+  Tensor phase = mul(reshape(cumulative_pos, {s[0], 1, length, 1}), freq);
+  Tensor cs = cast(cos(phase), dtype_), sn = cast(sin(phase), dtype_);
+  Tensor padding = reshape(mul(sub(valid, 1.0), std::numeric_limits<float>::max()), {s[0], 1, 1, length});
+  Tensor visible = reshape(gt(cumsum(valid, 1), zero), {s[0], 1, length, 1});
   const int stride = qwen_ ? 9 : 10;
   std::vector<Tensor> states;
   for (int layer = 0; layer < 3 * stride; ++layer) {

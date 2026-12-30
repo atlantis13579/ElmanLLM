@@ -266,6 +266,9 @@ Qwen2Output Qwen2::forward_impl(const Tensor& input_ids, const Tensor& attention
     const Qwen2Config& c = config_;
     require(logits == Qwen2Logits::All || logits == Qwen2Logits::Last || logits == Qwen2Logits::None, "invalid logits selection");
     require(input_ids.shape().size() == 2, "input IDs must have rank two");
+    if (past && past->length == 0 && past->layers.empty()) {
+        past = nullptr;
+    }
     int batch = input_ids.shape()[0], sequence = input_ids.shape()[1], previous = append ? append->previous() : past ? past->length : 0;
     if (graph_paged) {
         require(!append && !past && sequence == 1 && batch == graph_paged->map.batch() && !capture_hidden && !trace,

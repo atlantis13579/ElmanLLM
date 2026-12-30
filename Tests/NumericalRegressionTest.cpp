@@ -11,6 +11,7 @@
 #include "Inference/LLM/RoutedMLP.h"
 #include "Reinforcement/PPO.h"
 #include "Inference/LLM/Generation.h"
+#include "Inference/LLM/Sampling.h"
 #include "Layers/GraphModule.h"
 #include "Core/Memory.h"
 #include "Core/RandomStream.h"
@@ -986,6 +987,77 @@ void policy(Backend backend) {
     step.advantage = -1;
     step.old_log_probability = 100;
     check(near(rl::ppo_update(*model, optimizer, {step}).policy_loss, .8), "PPO negative plateau");
+    step.advantage = -1;
+    step.old_log_probability = -200;
+    const rl::PpoResult negative_spike = rl::ppo_update(*model, optimizer, {step});
+    check(std::isfinite(negative_spike.policy_loss) && std::isfinite(negative_spike.gradient_norm),
+          "PPO negative advantage log-ratio overflowed Float32");
+}
+
+void audit_regressions(Backend backend) {
+    // 1. top_k=1 tie-breaking must match greedy_token (lowest token ID on ties),
+    // and tiny finite temperatures must sample without overflowing to NaN.
+    const Tensor tied_logits = Tensor::from_data({1, 4}, {2.0f, 5.0f, 5.0f, 5.0f}, backend);
+    const Tensor empty_history = Tensor::zeros({1, 0}, backend, false, DType::Int32);
+    SamplingOptions top1;
+    top1.top_k = 1;
+    top1.temperature = 1.0;
+    SamplingRng rng_top1(99);
+    check(sample_tokens(tied_logits, empty_history, top1, rng_top1).at(0) == greedy_token(tied_logits),
+          "top_k=1 tie-breaking diverged from greedy_token");
+    SamplingOptions tiny_temp;
+    tiny_temp.temperature = 1e-38;
+    SamplingRng rng_tiny(7);
+    const int32_t sampled_tiny = sample_tokens(tied_logits, empty_history, tiny_temp, rng_tiny).at(0);
+    check(sampled_tiny >= 1 && sampled_tiny <= 3,
+          "Tiny temperature sampling failed or overflowed to NaN");
+
+    // 2. soft_target_cross_entropy with zero target probability on -Inf / masked logits.
+    const Tensor masked_logits = Tensor::from_data(
+        {1, 3}, {1.0f, 2.0f, -std::numeric_limits<float>::infinity()}, backend, true);
+    const Tensor target_probs = Tensor::from_data({1, 3}, {0.25f, 0.75f, 0.0f}, backend);
+    Tensor soft_loss = soft_target_cross_entropy(masked_logits, target_probs);
+    check(std::isfinite(soft_loss.data().at(0)),
+          "soft_target_cross_entropy produced NaN on zero-probability masked class");
+    soft_loss.backward();
+    for (float g : masked_logits.grad()) {
+        check(std::isfinite(g), "soft_target_cross_entropy backward produced non-finite gradient");
+    }
+
+    // 3. layer_norm on large constant rows near Float32 limits must remain centered and finite.
+    const Tensor extreme = Tensor::from_data({1, 4}, {1.7e38f, 1.7e38f, 1.7e38f, 1.7e38f}, backend, true);
+    const Tensor gamma = Tensor::ones({4}, backend, true);
+    const Tensor beta = Tensor::zeros({4}, backend, true);
+    Tensor normed = layer_norm(extreme, gamma, beta, 1e-5);
+    for (float v : normed.data()) {
+        check(std::isfinite(v) && std::abs(v) <= 1e-5f, "layer_norm overflowed on extreme finite inputs");
+    }
+
+    // 4. Tensor::zeros and Tensor::ones across integer dtypes.
+    for (DType dt : {DType::Int8, DType::UInt8, DType::Int16, DType::Int32, DType::Int64}) {
+        const Tensor z = Tensor::zeros({2, 3}, backend, false, dt);
+        const Tensor o = Tensor::ones({2, 3}, backend, false, dt);
+        check(z.dtype() == dt && o.dtype() == dt &&
+              cast(z, DType::Int64).int64_data() == std::vector<int64_t>(6, 0) &&
+              cast(o, DType::Int64).int64_data() == std::vector<int64_t>(6, 1),
+              "Integer Tensor::zeros/ones contract failed");
+    }
+
+    // 5. BatchNorm2d eval() preserves narrow input dtype and protects running stats from NaN batches.
+    nn::BatchNorm2d bn(2, backend);
+    const Tensor clean_batch = Tensor::from_data({2, 2, 1, 1}, {1.0f, 2.0f, 3.0f, 4.0f}, backend, false, DType::Float16);
+    bn.train(true);
+    const Tensor train_out = bn(clean_batch);
+    const std::vector<float> saved_mean = bn.named_buffers()[0].value.data();
+    const std::vector<float> saved_var = bn.named_buffers()[1].value.data();
+    const Tensor nan_batch = Tensor::from_data(
+        {2, 2, 1, 1}, {std::numeric_limits<float>::quiet_NaN(), 1.0f, 2.0f, 3.0f}, backend);
+    bn(nan_batch);
+    check(bn.named_buffers()[0].value.data() == saved_mean && bn.named_buffers()[1].value.data() == saved_var,
+          "Non-finite training batch corrupted BatchNorm2d running statistics");
+    bn.train(false);
+    const Tensor eval_out = bn(clean_batch);
+    check(eval_out.dtype() == train_out.dtype(), "BatchNorm2d eval() changed narrow output dtype");
 }
 
 void random_streams(Backend backend, const std::filesystem::path& dir) {
@@ -1049,6 +1121,7 @@ int main(int argc, char** argv) {
         shared_attention_heads(backend);
         causal_tiles(backend);
         attention_tiles(backend);
+        audit_regressions(backend);
         random_streams(backend, std::filesystem::u8path(argv[2]));
         return 0;
     } catch (const std::exception& e) {

@@ -20,16 +20,19 @@ using namespace inference;
 struct VaeConfig {
   std::vector<int> channels;
   int latent, output, groups, repeats;
-  double scaling;
+  double scaling, shift;
   bool quantize, attention;
   explicit VaeConfig(const Json& config)
       : channels(block_channels(config)), latent(config.int_or("latent_channels", 4)),
         output(config.int_or("out_channels", 3)), groups(config.int_or("norm_num_groups", 32)),
         repeats(config.int_or("layers_per_block", 2)), scaling(config.number_or("scaling_factor", 0.18215)),
+        shift(config.contains("shift_factor") && !config.at("shift_factor").is_null()
+                  ? config.number_or("shift_factor", 0.0) : 0.0),
         quantize(config.bool_or("use_post_quant_conv", true)), attention(config.bool_or("mid_block_add_attention", true)) {
     if (latent <= 0 || output <= 0 || groups <= 0 || repeats < 1 || repeats > 16 ||
-        !(scaling > 0) || !std::isfinite(scaling) || config.string_or("act_fn", "silu") != "silu")
+        !(scaling > 0) || !std::isfinite(scaling) || !std::isfinite(shift) || config.string_or("act_fn", "silu") != "silu") {
       throw std::invalid_argument("Unsupported Stable Diffusion VAE configuration");
+    }
     const Json::Array& types = config.at("up_block_types").array();
     if (types.size() != channels.size()) throw std::invalid_argument("VAE up blocks do not match channel stages");
     for (const Json& type : types) if (type.string() != "UpDecoderBlock2D")
@@ -113,7 +116,7 @@ VaeDecoder load_diffusion_vae(const std::filesystem::path& directory, Backend ba
   return {InferenceSession(backend, device, {{"latent", {dtype, {-1, config.latent, -1, -1}}}},
       {{"sample", {dtype, {-1, config.output, -1, -1}}}}, [model = std::move(model)](const NamedTensors& inputs) {
         return NamedTensors{{"sample", model->forward(inputs.at("latent"))}};
-      }), config.scaling, 1 << (config.channels.size() - 1)};
+      }), config.scaling, 1 << (config.channels.size() - 1), config.shift};
 }
 
 }  // namespace elman

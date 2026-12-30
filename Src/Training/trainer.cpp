@@ -87,19 +87,32 @@ float evaluate(Model& model, const BatchDataset& data, const DataLoader& loader,
   return static_cast<float>(total / order.size());
 }
 
-void synchronize_gradients(Model& model, ProcessGroup& group) {
-  if (group.size() == 1) return;
+bool synchronize_gradients(Model& model, ProcessGroup& group) {
+  if (group.size() == 1) {
+    return true;
+  }
+  bool finite = true;
   for (Parameter& parameter : model.parameters()) {
     Tensor& value = parameter.value;
+    if (!value.requires_grad() && !value.node()->gradient) {
+      continue;
+    }
     require(value.dtype() == DType::Float32 && value.node()->gradient,
             "Data parallel training requires a Float32 gradient for " + parameter.name);
     Tensor gradient = Tensor(value.node()->gradient).detach();
     std::vector<float> local = gradient.data();
     group.all_reduce_sum(local.data(), local.size());
+    for (float x : local) {
+      if (!std::isfinite(x)) {
+        finite = false;
+        break;
+      }
+    }
     // Add and view derivatives may share upstream storage across parameters.
     DeviceScope owner(value.backend(), value.device());
     value.node()->gradient = Tensor::from_data(value.shape(), local, value.backend()).node();
   }
+  return finite;
 }
 
 Json array(const std::vector<int>& numbers) {
@@ -417,7 +430,7 @@ int train_model(Model& model, const BatchDataset& data, const TrainingRun& run, 
     group.all_reduce_sum(&loss_value, 1);
     const bool gradients_finite = scaler.unscale_and_check(model);
     double overflow = gradients_finite && std::isfinite(loss_value) ? 0.0 : 1.0;
-    if (scaled) group.all_reduce_sum(&overflow, 1);
+    group.all_reduce_sum(&overflow, 1);
     double rate = optimizer.learning_rate();
     if (global_step < uint64_t(warmup)) {
       rate *= static_cast<double>(global_step + 1) / warmup;
@@ -429,10 +442,15 @@ int train_model(Model& model, const BatchDataset& data, const TrainingRun& run, 
     }
     double norm = 0;
     const uint64_t optimizer_before = profile_steps ? backend_dispatch_count(run.backend) : 0;
-    const auto optimizer_started = Clock::now();
+    const Clock::time_point optimizer_started = Clock::now();
     if (overflow == 0) {
-      synchronize_gradients(model, group);
-      norm = optimizer.update(model, rate);
+      const bool reduced_finite = synchronize_gradients(model, group);
+      if (!reduced_finite && scaled) {
+        overflow = 1.0;
+        ++skipped_steps;
+      } else {
+        norm = optimizer.update(model, rate);
+      }
     } else {
       ++skipped_steps;
     }

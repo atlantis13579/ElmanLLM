@@ -220,7 +220,7 @@ static Tensor binary(const std::string& op, const Tensor& a, const Tensor& b) {
                    mul(g, mul(b, pow(a, sub(b, 1)))));
       }
       if (right.requires_grad()) {
-        gb = where(logical_and(eq(a, scalar(0, a.backend())), ge(b, scalar(0, b.backend()))),
+        gb = where(logical_and(eq(a, scalar(0, a.backend())), gt(b, scalar(0, b.backend()))),
                    scalar(0, a.backend()), mul(g, mul(pow(a, b), log(a))));
       }
     } else {
@@ -420,6 +420,9 @@ Tensor swish(const Tensor& x) {
   return silu(x);
 }
 Tensor silu_mul(const Tensor& gate, const Tensor& up) {
+  if (const DType target = autocast::dtype(); autocast::should_cast({&gate, &up}, target)) {
+    return silu_mul(cast(gate, target), cast(up, target));
+  }
   if (is_low_precision_float(gate.dtype()) || is_low_precision_float(up.dtype())) {
     require(gate.dtype() == up.dtype(), "Low precision SiLU multiplication requires matching dtypes");
     return tracked(dispatch_tensor("silu_mul", broadcast(gate.shape(), up.shape()), {gate, up}, {}, gate.dtype()), {gate, up}, [gate, up](const Tensor& gradient) {
@@ -449,6 +452,9 @@ Tensor silu_mul(const Tensor& gate, const Tensor& up) {
   });
 }
 Tensor rotary_embedding(const Tensor& x, const Tensor& cosine, const Tensor& sine) {
+  if (const DType target = autocast::dtype(); autocast::should_cast({&x, &cosine, &sine}, target)) {
+    return rotary_embedding(cast(x, target), cast(cosine, target), cast(sine, target));
+  }
   if (is_low_precision_float(x.dtype()) || is_low_precision_float(cosine.dtype()) || is_low_precision_float(sine.dtype())) {
     require(x.dtype() == cosine.dtype() && x.dtype() == sine.dtype(), "Low precision rotary operands must match");
     require(!x.shape().empty() && x.shape().back() % 2 == 0, "Rotary input requires an even trailing dimension");
@@ -1191,6 +1197,9 @@ Tensor matmul_transposed(const Tensor& a, const Tensor& b) {
 }
 Tensor addmm(const Tensor& c, const Tensor& a, const Tensor& b, double beta,
              double alpha) {
+  if (const DType target = autocast::dtype(); autocast::should_cast({&c, &a, &b}, target)) {
+    return addmm(cast(c, target), cast(a, target), cast(b, target), beta, alpha);
+  }
   require(a.dtype() == b.dtype() && a.dtype() == c.dtype(), "addmm requires matching dtypes");
   require(a.shape().size() == 2 && b.shape().size() == 2 && a.shape()[1] == b.shape()[0], "addmm matrix dimensions mismatch");
   Shape shape{a.shape()[0], b.shape()[1]};
@@ -1286,6 +1295,9 @@ Tensor linear(const Tensor& x, const Tensor& w, const Tensor& b) {
   });
 }
 Tensor packed_linear(const Tensor& x, const Tensor& w, const std::vector<int>& widths, const Tensor& b) {
+  if (const DType target = autocast::dtype(); autocast::should_cast({&x, &w, &b}, target)) {
+    return packed_linear(cast(x, target), cast(w, target), widths, autocast::cast_optional(b, target));
+  }
   require(!x.shape().empty() && w.shape().size() == 2 && x.shape().back() == w.shape()[1],
           "Packed linear expects input [...,in] and weight [sum(out),in]");
   require(x.dtype() == w.dtype() && (is_differentiable_float(x.dtype()) || is_complex(x.dtype()) || is_arithmetic_integer(x.dtype())) &&
@@ -1445,6 +1457,10 @@ Tensor attention_softmax(const Tensor& scores, const Tensor& mask, double diviso
 }
 Tensor tiled_attention(const Tensor& query, const Tensor& key, const Tensor& value,
                        const Tensor& mask, double divisor, int query_tile, bool causal, int causal_offset, AttentionTiling tiling) {
+  if (const DType target = autocast::dtype(); autocast::should_cast({&query, &key, &value, &mask}, target)) {
+    return tiled_attention(cast(query, target), cast(key, target), cast(value, target), cast(mask, target),
+                           divisor, query_tile, causal, causal_offset, tiling);
+  }
   if (is_low_precision_float(query.dtype()) || is_low_precision_float(key.dtype()) || is_low_precision_float(value.dtype()) || is_low_precision_float(mask.dtype())) {
     require(query.dtype() == key.dtype() && query.dtype() == value.dtype() && query.dtype() == mask.dtype(), "Low precision attention operands must match");
     require(query.shape().size() == 4 && value.shape().size() == 4, "Tiled attention requires rank-four inputs");
@@ -1571,6 +1587,9 @@ Tensor tiled_attention(const Tensor& query, const Tensor& key, const Tensor& val
 }
 
 Tensor log_softmax(const Tensor& x, int dim) {
+  if (autocast::should_cast({&x}, DType::Float32)) {
+    return log_softmax(cast(x, DType::Float32), dim);
+  }
   require(is_differentiable_float(x.dtype()), "Log softmax requires floating input");
   if (x.shape().empty()) {
     require(dim == 0 || dim == -1, "Scalar log_softmax axis out of range");
@@ -1880,10 +1899,22 @@ Tensor layer_norm(const Tensor& x, const Tensor& w, const Tensor& b,
   Tensor normalized,inverse,output;
   {
     graph::RecordingGuard recording;
-    // Translation before summation keeps constant large rows exactly centered.
-    // Both directions remain ordinary primitive graphs for the fusion analyzer.
-    Tensor shifted=x.shape().back()>0?sub(x,slice(x,-1,0,1)):x;
-    Tensor centered=sub(shifted,mean(shifted,-1,true));
+    // Translation before summation keeps constant large rows centered while
+    // half-scale differencing above 1e38 prevents opposite-sign subtraction overflow.
+    Tensor centered = x;
+    if (x.shape().back() > 0) {
+      const Tensor first = slice(x, -1, 0, 1);
+      const Tensor limit = scalar(1e38f, x.backend());
+      const Tensor half_x = mul(x, 0.5f);
+      const Tensor half_first = mul(first, 0.5f);
+      const Tensor half_diff = sub(half_x, half_first);
+      const Tensor safe_centered = mul(sub(half_diff, mean(half_diff, -1, true)), 2.0f);
+      const Tensor standard_shifted = sub(x, first);
+      const Tensor standard_centered = sub(standard_shifted, mean(standard_shifted, -1, true));
+      centered = where(lt(abs(first), limit), standard_centered, safe_centered);
+    } else {
+      centered = sub(x, mean(x, -1, true));
+    }
     inverse=rsqrt(add(mean(mul(centered,centered),-1,true),eps));
     normalized=mul(centered,inverse);
     output=add(mul(normalized,w),b);
@@ -2037,8 +2068,11 @@ Tensor soft_target_cross_entropy(const Tensor& logits, const Tensor& probabiliti
   require(logits.dtype() == probabilities.dtype() && is_differentiable_float(logits.dtype()) &&
           logits.backend() == probabilities.backend(), "Soft cross entropy requires matching floating tensors");
   const DType dtype = logits.dtype() == DType::Float64 ? DType::Float64 : DType::Float32;
-  Tensor log_probs = log_softmax(cast(logits, dtype), -1);
-  return mul(mean_all(sum(mul(cast(probabilities, dtype), log_probs), -1)), -1);
+  const Tensor log_probs = log_softmax(cast(logits, dtype), -1);
+  const Tensor probs = cast(probabilities, dtype);
+  const Tensor zero = Tensor::zeros({}, logits.backend(), false, dtype);
+  const Tensor terms = where(gt(probs, zero), mul(probs, log_probs), zero);
+  return mul(mean_all(sum(terms, -1)), -1);
 }
 
 Tensor cross_entropy(const Tensor& logits, const Tensor& targets) {

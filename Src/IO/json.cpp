@@ -1,12 +1,14 @@
 #include "IO/json.h"
 #include "Core/LocalFunction.h"
 
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <locale>
 #include <sstream>
 #include <stdexcept>
 
@@ -148,17 +150,23 @@ private:
             while (position_ < text_.size() && text_[position_] >= '0' && text_[position_] <= '9') ++position_;
             if (position_ == digits) fail("missing exponent digits");
         }
-        try {
-            double number = std::stod(text_.substr(start, position_ - start));
-            if (!std::isfinite(number)) fail("number out of range");
-            return Json(number);
-        } catch (const std::invalid_argument&) { fail("invalid number"); }
-          catch (const std::out_of_range&) { fail("number out of range"); }
+        double number = 0.0;
+        const char* const begin_ptr = text_.data() + start;
+        const char* const end_ptr = text_.data() + position_;
+        const std::from_chars_result parsed = std::from_chars(begin_ptr, end_ptr, number);
+        if (parsed.ec == std::errc::result_out_of_range || !std::isfinite(number)) {
+            fail("number out of range");
+        }
+        if (parsed.ec != std::errc{} || parsed.ptr != end_ptr) {
+            fail("invalid number");
+        }
+        return Json(number);
     }
 };
 
 std::string quote(const std::string& text) {
     std::ostringstream out;
+    out.imbue(std::locale::classic());
     out << '"';
     for (unsigned char c : text) {
         switch (c) {
@@ -232,11 +240,19 @@ std::string Json::dump(int indent) const {
     if (is_null()) return "null";
     if (std::holds_alternative<bool>(value_)) return boolean() ? "true" : "false";
     if (std::holds_alternative<double>(value_)) {
-        if (!std::isfinite(number())) throw std::runtime_error("Cannot serialize non-finite JSON number");
-        std::ostringstream out; out << std::setprecision(17) << number(); return out.str();
+        if (!std::isfinite(number())) {
+            throw std::runtime_error("Cannot serialize non-finite JSON number");
+        }
+        std::ostringstream out;
+        out.imbue(std::locale::classic());
+        out << std::setprecision(17) << number();
+        return out.str();
     }
-    if (std::holds_alternative<std::string>(value_)) return quote(string());
+    if (std::holds_alternative<std::string>(value_)) {
+        return quote(string());
+    }
     std::ostringstream out;
+    out.imbue(std::locale::classic());
     bool obj = is_object();
     out << (obj ? '{' : '[');
     size_t count = obj ? object().size() : array().size();

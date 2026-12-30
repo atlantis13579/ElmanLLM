@@ -162,6 +162,9 @@ double Optimizer::update(Model& model, double rate) {
   std::vector<std::vector<float>> gradients(count), proposed_narrow(count);
   std::vector<Tensor> tensor_gradients(count), proposed_tensors(count);
   const bool batch_validation = count && std::all_of(model.parameters().begin(), model.parameters().end(), [&](const Parameter& p) {
+    if (!p.value.requires_grad() && !p.value.node()->gradient) {
+      return true;
+    }
     return state_.uses_resident_float32(p.value) && p.value.backend() == Backend::CUDA &&
            p.value.device() == model.parameters().front().value.device();
   });
@@ -177,6 +180,9 @@ double Optimizer::update(Model& model, double rate) {
   for (size_t i = 0; i < count; ++i) {
     const Parameter& parameter = model.parameters()[i];
     const Tensor& value = parameter.value;
+    if (!value.requires_grad() && !value.node()->gradient) {
+      continue;
+    }
     const bool low = is_low_precision_float(value.dtype());
     const bool resident = state_.uses_resident_float32(value);
     float parameter_squares = 0.f;
@@ -295,8 +301,11 @@ double Optimizer::update(Model& model, double rate) {
   // Prepare every update before mutating parameters or advancing any state.
   for (size_t i = 0; i < count; ++i) {
     const Parameter& parameter = model.parameters()[i];
-    auto parameter_step = step;
-    auto parameter_float_step = float_step;
+    if (!parameter.value.requires_grad() && !parameter.value.node()->gradient) {
+      continue;
+    }
+    optimizer_internal::StepParameters parameter_step = step;
+    FloatOptimizerParameters parameter_float_step = float_step;
     if (decay_matrix_parameters_only_ && parameter.value.shape().size() < 2) {
       parameter_step.weight_decay = 0;
       parameter_float_step.decay = 0;
@@ -357,11 +366,16 @@ double Optimizer::update(Model& model, double rate) {
   resident_checks.finish();
   for (size_t i = 0; i < count; ++i) {
     Tensor& value = model.parameters()[i].value;
+    if (!value.requires_grad() && !value.node()->gradient) {
+      continue;
+    }
     if (proposed_tensors[i].defined()) {
       DeviceScope owner(value.backend(), value.device());
       dispatch_tensor_into("copy", value, {proposed_tensors[i]});
       ++value.node()->value->version;
-    } else value.assign(proposed_narrow[i]);
+    } else {
+      value.assign(proposed_narrow[i]);
+    }
   }
   state_ = std::move(next);
   return norm;

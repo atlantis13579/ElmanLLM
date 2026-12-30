@@ -26,10 +26,26 @@ inline float cpu_read(const uint32_t* data, int index, int dtype) {
   if (dtype == 2) return reinterpret_cast<const uint8_t*>(data)[index] != 0 ? 1.0f : 0.0f;
   return dtype == 0 ? cpu_float(data[index]) : float(int32_t(data[index]));
 }
+inline int32_t cpu_saturate_int32(float value) {
+  if (std::isnan(value)) {
+    return 0;
+  }
+  if (value >= 2147483648.0f) {
+    return std::numeric_limits<int32_t>::max();
+  }
+  if (value <= -2147483648.0f) {
+    return std::numeric_limits<int32_t>::min();
+  }
+  return static_cast<int32_t>(value);
+}
 inline int cpu_read_int(const uint32_t* data, int index, int dtype) {
-  if (dtype == 3 || dtype == 4) return int(cpu_read(data, index, dtype));
-  if (dtype == 2) return reinterpret_cast<const uint8_t*>(data)[index] != 0 ? 1 : 0;
-  return dtype == 0 ? int(cpu_float(data[index])) : int32_t(data[index]);
+  if (dtype == 3 || dtype == 4) {
+    return cpu_saturate_int32(cpu_read(data, index, dtype));
+  }
+  if (dtype == 2) {
+    return reinterpret_cast<const uint8_t*>(data)[index] != 0 ? 1 : 0;
+  }
+  return dtype == 0 ? cpu_saturate_int32(cpu_float(data[index])) : int32_t(data[index]);
 }
 inline void cpu_write(uint32_t* data, int index, float value, int dtype) {
   if (dtype == 3 || dtype == 4) {
@@ -38,10 +54,8 @@ inline void cpu_write(uint32_t* data, int index, float value, int dtype) {
     data[index] = cpu_bits(value);
   } else if (dtype == 2) {
     reinterpret_cast<uint8_t*>(data)[index] = value != 0.0f ? 1u : 0u;
-  } else if (std::isnan(value) || value >= 2147483648.0f || value <= -2147483648.0f) {
-    data[index] = 2147483648u;
   } else {
-    data[index] = uint32_t(int32_t(value));
+    data[index] = static_cast<uint32_t>(cpu_saturate_int32(value));
   }
 }
 inline void cpu_write_int(uint32_t* data, int index, int value, int dtype) {

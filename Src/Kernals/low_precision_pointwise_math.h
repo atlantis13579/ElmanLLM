@@ -68,6 +68,7 @@ ELMAN_LOW_POINTWISE_HD inline float low_precision_pointwise_value(LowPrecisionPo
         return ::logf(x);
     case LowPrecisionPointwise::Sin: return ::sinf(x);
     case LowPrecisionPointwise::Cos: return ::cosf(x);
+    case LowPrecisionPointwise::Tanh: return ::tanhf(x);
     case LowPrecisionPointwise::Abs: return ::fabsf(x);
     case LowPrecisionPointwise::Sign: return float(x > 0) - float(x < 0);
     case LowPrecisionPointwise::Relu:

@@ -19,20 +19,29 @@ BatchNorm2d::BatchNorm2d(int channels, Backend backend, double epsilon, double m
 }
 
 Tensor BatchNorm2d::forward(const Tensor& input, uint32_t) {
-  if (input.shape().size() != 4 || input.shape()[1] != channels_)
+  if (input.shape().size() != 4 || input.shape()[1] != channels_) {
     throw std::invalid_argument("BatchNorm2d expects NCHW input");
+  }
   if (!training()) {
     const Shape affine{1, channels_, 1, 1};
+    const DType original_dtype = input.dtype();
+    const Tensor input_fp32 = original_dtype == DType::Float32 ? input : cast(input, DType::Float32);
     Tensor center = reshape(running_mean_, affine);
     Tensor scale = reshape(rsqrt(add(running_var_, epsilon_)), affine);
-    return add(mul(mul(sub(input, center), scale), reshape(weight_, affine)),
-               reshape(bias_, affine));
+    Tensor normalized = add(mul(mul(sub(input_fp32, center), scale), reshape(weight_, affine)),
+                            reshape(bias_, affine));
+    if (original_dtype != DType::Float32) {
+      return cast(normalized, original_dtype);
+    }
+    return normalized;
   }
   Tensor result = batch_norm(input, weight_, bias_, epsilon_);
   graph::RecordingGuard no_grad;
   Tensor rows = reshape(permute(cast(input.detach(), DType::Float32), {1, 0, 2, 3}), {channels_, -1});
   const int count = rows.shape()[1];
-  if (count < 2) throw std::invalid_argument("BatchNorm2d needs at least two values per channel");
+  if (count < 2) {
+    throw std::invalid_argument("BatchNorm2d needs at least two values per channel");
+  }
   Tensor average = mean(rows, 1);
   Tensor centered = sub(rows, unsqueeze(average, 1));
   Tensor variance = mean(mul(centered, centered), 1);
@@ -40,8 +49,13 @@ Tensor BatchNorm2d::forward(const Tensor& input, uint32_t) {
   const Tensor next_mean = add(mul(running_mean_, 1 - momentum_), mul(average, momentum_));
   const Tensor next_var = add(mul(running_var_, 1 - momentum_),
                               mul(variance, momentum_ * count / (count - 1)));
-  dispatch_tensor_into("copy", running_mean_, {next_mean});
-  dispatch_tensor_into("copy", running_var_, {next_var});
+  // Guard running buffers atomically across all channels against non-finite batches without host sync.
+  const Tensor zero_scalar = Tensor::zeros({}, average.backend(), false, DType::Float32);
+  const Tensor batch_finite = eq(sum_all(add(mul(average, 0.0f), mul(variance, 0.0f))), zero_scalar);
+  const Tensor safe_mean = where(batch_finite, next_mean, running_mean_);
+  const Tensor safe_var = where(batch_finite, next_var, running_var_);
+  dispatch_tensor_into("copy", running_mean_, {safe_mean});
+  dispatch_tensor_into("copy", running_var_, {safe_var});
   ++running_mean_.node()->value->version;
   ++running_var_.node()->value->version;
   return result;

@@ -2,6 +2,7 @@
 
 #include <cmath>
 
+#include "Core/Device.h"
 #include "Reinforcement/Reinforcement.h"
 
 namespace elman::policy {
@@ -52,9 +53,13 @@ UpdateResult train_batch(Model& model, Optimizer& opt,
   }
   std::uniform_int_distribution<size_t> draw(0, samples.size() - 1);
   const Backend backend = model.parameters().front().value.backend();
+  DeviceScope owner(backend, model.parameters().front().value.device());
   Shape shape = sample_shape;
   shape.insert(shape.begin(), batch);
-  std::vector<float> input, policies, values, mask;
+  std::vector<float> input;
+  std::vector<float> policies;
+  std::vector<float> values;
+  std::vector<float> mask;
   std::vector<int32_t> chosen;
   for (int i = 0; i < batch; ++i) {
     const policy::Sample& s = samples[preselected ? size_t(i) : draw(random)];
@@ -62,12 +67,10 @@ UpdateResult train_batch(Model& model, Optimizer& opt,
     policies.insert(policies.end(), s.policy.begin(), s.policy.end());
     values.push_back(s.value);
     chosen.push_back(s.action);
-    if (objective == Objective::Reinforce || loss_graph) {
-      size_t start = mask.size();
-      mask.resize(start + actions, -1e30f);
-      for (int a : s.obs.legal) {
-        mask[start + a] = 0;
-      }
+    const size_t start = mask.size();
+    mask.resize(start + actions, -1e30f);
+    for (int a : s.obs.legal) {
+      mask[start + a] = 0.0f;
     }
   }
   for (Parameter& p : model.parameters()) {
@@ -75,41 +78,43 @@ UpdateResult train_batch(Model& model, Optimizer& opt,
   }
   Tensor output = model.forward(Tensor::from_data(shape, input, backend), true);
   Tensor logits = slice(output, 1, 0, actions);
+  Tensor prediction = squeeze(slice(output, 1, actions, actions + 1), 1);
   Tensor targets = Tensor::from_data({batch}, values, backend);
   if (loss_graph) {
     std::vector<float> weights(3, 0);
     weights.at(static_cast<size_t>(objective)) = 1;
-    const auto losses = loss_graph->forward(nn::TensorMap{
+    const nn::TensorMap losses = loss_graph->forward(nn::TensorMap{
         {"logits", logits},
-        {"prediction", squeeze(slice(output, 1, actions, actions + 1), 1)},
+        {"prediction", prediction},
         {"target_policy", Tensor::from_data({batch, actions}, policies, backend)},
         {"target_value", targets},
         {"actions", Tensor::from_int_data({batch}, chosen, backend)},
         {"legal_mask", Tensor::from_data({batch, actions}, mask, backend)},
         {"objective", Tensor::from_data({3}, weights, backend)}}, true);
     Tensor loss = losses.at("loss");
-    const float total = loss.data().at(0), policy = losses.at("policy_loss").data().at(0),
-                value = losses.at("value_loss").data().at(0);
-    if (loss.numel() != 1 || !std::isfinite(total) || !std::isfinite(policy) || !std::isfinite(value))
+    const float total = loss.data().at(0);
+    const float policy_val = losses.at("policy_loss").data().at(0);
+    const float value_val = losses.at("value_loss").data().at(0);
+    if (loss.numel() != 1 || !std::isfinite(total) || !std::isfinite(policy_val) || !std::isfinite(value_val)) {
       throw std::runtime_error("Non-finite source policy-value loss");
+    }
     loss.backward();
     const double norm = opt.update(model, opt.learning_rate());
-    return {opt.state().step, policy, value, norm};
+    return {opt.state().step, policy_val, value_val, norm};
   }
-  Tensor cost =
-      mse_loss(squeeze(slice(output, 1, actions, actions + 1), 1), targets);
+  Tensor cost = mse_loss(prediction, targets);
+  Tensor masked = add(logits, Tensor::from_data({batch, actions}, mask, backend));
   Tensor policy;
   if (objective == Objective::Reinforce) {
-    Tensor masked =
-        add(logits, Tensor::from_data({batch, actions}, mask, backend));
+    Tensor advantage = sub(targets, prediction.detach());
     policy = rl::policy_gradient_loss(
-        masked, Tensor::from_int_data({batch}, chosen, backend), targets);
+        masked, Tensor::from_int_data({batch}, chosen, backend), advantage);
   } else if (objective == Objective::Imitation) {
     policy =
-        cross_entropy(logits, Tensor::from_int_data({batch}, chosen, backend));
+        cross_entropy(masked, Tensor::from_int_data({batch}, chosen, backend));
   } else {
     policy = soft_target_cross_entropy(
-        logits, Tensor::from_data({batch, actions}, policies, backend));
+        masked, Tensor::from_data({batch, actions}, policies, backend));
   }
   Tensor loss = add(policy, cost);
   if (!std::isfinite(loss.data().front())) {

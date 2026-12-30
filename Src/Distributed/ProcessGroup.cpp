@@ -242,16 +242,20 @@ class ProcessGroup::Impl {
         receive_all(peers_[0], values, count * sizeof(T));
         return;
       }
-      std::array<T, 4096> scratch;
-      for (int peer = 1; peer < size(); ++peer) {
-        for (size_t offset = 0; offset < count;) {
-          const size_t chunk = std::min(scratch.size(), count - offset);
+      std::vector<T> scratch(16384);
+      for (size_t offset = 0; offset < count;) {
+        const size_t chunk = std::min(scratch.size(), count - offset);
+        for (int peer = 1; peer < size(); ++peer) {
           receive_all(peers_[peer], scratch.data(), chunk * sizeof(T));
-          for (size_t i = 0; i < chunk; ++i) values[offset + i] += scratch[i];
-          offset += chunk;
+          for (size_t i = 0; i < chunk; ++i) {
+            values[offset + i] += scratch[i];
+          }
         }
+        offset += chunk;
       }
-      for (int peer = 1; peer < size(); ++peer) send_all(peers_[peer], values, count * sizeof(T));
+      for (int peer = 1; peer < size(); ++peer) {
+        send_all(peers_[peer], values, count * sizeof(T));
+      }
     });
   }
 

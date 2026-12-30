@@ -210,18 +210,23 @@ Tensor Tensor::from_data(Shape shape, const std::vector<float>& data, Backend b,
   return Tensor(n);
 }
 Tensor Tensor::zeros(Shape s, Backend b, bool grad, DType dtype) {
-  if (b == Backend::CUDA) {
-    require(!grad || is_differentiable_float(dtype) || is_complex(dtype),
-            "Only implemented floating tensors can require gradients");
-    std::shared_ptr<TensorNode> node = std::make_shared<TensorNode>();
-    node->shape = std::move(s);
-    node->value = backend_allocate(b, shape_element_count(node->shape), dtype);
-    node->requires_grad = grad;
-    return Tensor(node);
-  }
-  return from_data(s, std::vector<float>(shape_element_count(s), 0), b, grad, dtype);
+  require(!grad || is_differentiable_float(dtype) || is_complex(dtype),
+          "Only implemented floating tensors can require gradients");
+  require(is_arithmetic_float(dtype) || is_low_precision_float(dtype) || is_complex(dtype) ||
+              is_arithmetic_integer(dtype) || dtype == DType::Bool,
+          "Unsupported zero-initialization dtype");
+  std::shared_ptr<TensorNode> node = std::make_shared<TensorNode>();
+  node->shape = std::move(s);
+  node->value = backend_allocate(b, shape_element_count(node->shape), dtype);
+  node->requires_grad = grad;
+  return Tensor(node);
 }
 Tensor Tensor::ones(Shape s, Backend b, bool grad, DType dtype) {
+  if (is_arithmetic_integer(dtype)) {
+    require(!grad, "Only implemented floating tensors can require gradients");
+    const size_t count = shape_element_count(s);
+    return from_int_data(std::move(s), std::vector<int32_t>(count, 1), b, dtype);
+  }
   return from_data(s, std::vector<float>(shape_element_count(s), 1), b, grad, dtype);
 }
 Tensor Tensor::to(Backend b) const {

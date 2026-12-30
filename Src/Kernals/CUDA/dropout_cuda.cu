@@ -7,7 +7,10 @@ namespace elman {
 __global__ void float_dropout_kernel(float* output, const float* input, int count, int seed, int offset,
                                      float threshold, float scale, bool training) {
   const int i = int(blockIdx.x * blockDim.x + threadIdx.x);
-  if (i < count) output[i] = training ? input[i] * (elman_random(i, seed, offset) >= threshold ? scale : 0.f) : input[i];
+  if (i < count) {
+    const float factor = elman_random(i, seed, offset) >= threshold ? scale : 0.0f;
+    output[i] = training ? input[i] * factor : input[i];
+  }
 }
 __global__ void kernel_dropout_cuda(uint32_t* out, const uint32_t* a,
                                     const uint32_t* b, const uint32_t* c,
@@ -28,7 +31,7 @@ __global__ void kernel_dropout_cuda(uint32_t* out, const uint32_t* a,
     const bool keep = probability < 1. && sample >= probability;
     const float scale = floating_dropout_scale(DType(p.output_dtype()), probability, p.attribute(kernal_attr::dropout::kBackward) != 0);
     const bool masked = !keep && attention_dropout_backward(p);
-    WRITE_OUTPUT(i, masked ? 0.f : READ_A(i) * (keep ? scale : 0.f));
+    WRITE_OUTPUT(i, masked ? 0.0f : READ_A(i) * (keep ? scale : 0.0f));
   }
 }
 void launch_dropout_cuda(uint32_t* out, const uint32_t* a, const uint32_t* b,

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <thread>
 
@@ -92,7 +93,7 @@ struct GenerationScheduler::Impl {
     MemoryReservation metadata;
     std::shared_ptr<PagedKVPool> pool;
     std::shared_ptr<PrefixCache> prefixes;
-    std::unique_ptr<Qwen2PagedGraph> graph;
+    std::map<size_t, std::unique_ptr<Qwen2PagedGraph>> graphs;
     mutable std::mutex mutex;
     std::condition_variable work;
     std::vector<Waiting> waiting;
@@ -219,12 +220,24 @@ struct GenerationScheduler::Impl {
         const size_t active_limit = pool ? size_t(options.max_active_requests) : 1;
         while (!counters.closed && !waiting.empty() && active.size() < active_limit) {
             GenerationScheduler::Impl::Waiting& row = waiting.front();
-            LocalFunction fits{[&](int cached) { return row.blocks-size_t(cached/16)<=counters.capacity_blocks-counters.reserved_blocks; }};
-            int matched=prefixes ? prefixes->matched_tokens(row.input) : 0;
-            while (!fits(matched) && prefixes && prefixes->reclaim_one()) {
-                refresh_locked();matched=prefixes->matched_tokens(row.input);
+            LocalFunction fits{[&](int cached) {
+                return row.blocks - size_t(cached / 16) <= counters.capacity_blocks - counters.reserved_blocks;
+            }};
+            int matched = prefixes ? prefixes->matched_tokens(row.input) : 0;
+            if (!fits(matched) && prefixes) {
+                const size_t max_reclaimable =
+                    counters.capacity_blocks - counters.reserved_blocks + prefixes->stats().retained_blocks;
+                if (row.blocks > max_reclaimable) {
+                    break;
+                }
             }
-            if (!fits(matched)) break;
+            while (!fits(matched) && prefixes && prefixes->reclaim_one()) {
+                refresh_locked();
+                matched = prefixes->matched_tokens(row.input);
+            }
+            if (!fits(matched)) {
+                break;
+            }
             std::unique_ptr<GenerationSession> session;
             uint64_t entry = 0;
             int reused = 0;
@@ -363,10 +376,16 @@ SchedulerStep GenerationScheduler::step() {
         batch_options.asynchronous = s.options.asynchronous;
         batch_options.pinned_staging = s.options.pinned_staging;
         if (s.options.cuda_graph) {
-            batch_options.decode_graph = &s.graph;
             batch_options.graph_context_limit = s.options.max_context;
         }
         for (;;) {
+            if (s.options.cuda_graph) {
+                auto found_graph = s.graphs.find(selected.size());
+                if (found_graph == s.graphs.end() && s.graphs.size() >= 8) {
+                    s.graphs.erase(s.graphs.begin());
+                }
+                batch_options.decode_graph = &s.graphs[selected.size()];
+            }
             std::vector<GenerationSession*> sessions;
             result.requests.clear();
             for (GenerationScheduler::Impl::Active* row : selected) { sessions.push_back(row->session.get()); result.requests.push_back(row->state->id); }

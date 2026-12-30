@@ -75,7 +75,10 @@ int diffusion_command(int argc, char** argv) {
   std::cerr << "[sd] Loading model " << root.string() << " (" << backend_name(backend) << ", " << dtype_name(dtype) << ")\n";
   DiffusionSession session = DiffusionSession::load(root, backend, device, dtype);
   DiffusionInput input{prompt, negative, width, height, steps, seed, guidance, {}};
-  if (!latent_path.empty()) input.initial_latent = SafetensorsFile(latent_path).load("latent", backend);
+  if (!latent_path.empty()) {
+    DeviceScope owner(backend, device);
+    input.initial_latent = cast(SafetensorsFile(latent_path).load("latent", backend), dtype);
+  }
   DiffusionTrace trace;
   if (!trace_directory.empty()) {
     trace = [&](const std::string& name, const Tensor& tensor) {

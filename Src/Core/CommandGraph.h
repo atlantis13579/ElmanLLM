@@ -38,6 +38,10 @@ bool lowering_cuda_graph();
 bool recording_cuda_graph();
 BufferPtr replay_cuda_graph_workspace(size_t bytes);
 void record_cuda_graph_workspace(const BufferPtr& buffer);
+void record_custom_cuda_command(const BufferPtr& output,
+                                const std::vector<BufferPtr>& inputs,
+                                const std::vector<BufferPtr>& workspace,
+                                std::function<void()> launch);
 }
 #endif
 } // namespace elman

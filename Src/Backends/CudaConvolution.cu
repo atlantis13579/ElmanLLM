@@ -1,4 +1,5 @@
 #include "Backends/CudaConvolution.h"
+#include "Core/CommandGraph.h"
 #include "Backends/CudaGemm.h"
 
 #include "Backends/CudaExecution.h"
@@ -152,7 +153,12 @@ bool try_convolution_cuda(CudaConvolution operation, uint32_t* out, const uint32
   }
   constexpr int64_t minimum_work = 1LL << 19;
   const int64_t work = int64_t(y[0]) * y[1] * y[2] * y[3] * w[1] * w[2] * w[3];
-  if (work < minimum_work) return false;
+  if (work < minimum_work) {
+    return false;
+  }
+  if (detail::recording_cuda_graph() || detail::lowering_cuda_graph()) {
+    return false;
+  }
 
   const cudaStream_t stream = current_cuda_stream();
   cudaStreamCaptureStatus capturing;

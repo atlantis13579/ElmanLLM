@@ -23,6 +23,7 @@ bool Tensor::requires_grad() const {
 
 std::vector<float> Tensor::grad() const {
   require(defined(), "Undefined tensor");
+  require(dtype() != DType::Float64, "Float64 gradients require double_grad()");
   return node_->gradient ? Tensor(node_->gradient).data()
                          : std::vector<float>{};
 }

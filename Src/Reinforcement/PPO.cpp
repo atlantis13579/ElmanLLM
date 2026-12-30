@@ -1,4 +1,6 @@
 #include "Reinforcement/PPO.h"
+#include "Core/Device.h"
+#include "Core/LocalFunction.h"
 #include <cmath>
 #include <stdexcept>
 
@@ -55,13 +57,18 @@ PpoResult ppo_update(Model& model, Optimizer& optimizer, const std::vector<PpoSt
     }
     const int n = static_cast<int>(batch.size());
     const Backend backend = model.parameters().front().value.backend();
-    for (Parameter& parameter : model.parameters()) parameter.value.zero_grad();
+    DeviceScope owner(backend, model.parameters().front().value.device());
+    for (Parameter& parameter : model.parameters()) {
+        parameter.value.zero_grad();
+    }
     Tensor output = model.forward(Tensor::from_data({n, features}, observations, backend), true);
     Tensor mean = slice(output, 1, 0, actions);
     Tensor value = squeeze(slice(output, 1, actions, actions + 1), 1);
     if (loss_graph) {
-        const auto scalar = [&](double value) { return Tensor::from_data({}, {float(value)}, backend); };
-        const auto losses = loss_graph->forward(nn::TensorMap{
+        LocalFunction scalar{[&](double v) {
+            return Tensor::from_data({}, {float(v)}, backend);
+        }};
+        const nn::TensorMap losses = loss_graph->forward(nn::TensorMap{
             {"mean", mean}, {"value", value},
             {"action", Tensor::from_data({n, actions}, actions_data, backend)},
             {"old_log_probability", Tensor::from_data({n}, old_log, backend)},
@@ -70,9 +77,11 @@ PpoResult ppo_update(Model& model, Optimizer& optimizer, const std::vector<PpoSt
             {"standard_deviation", scalar(standard_deviation)}, {"clip", scalar(clip)},
             {"value_coefficient", scalar(value_coefficient)}}, true);
         Tensor loss = losses.at("loss");
-        const float policy = losses.at("policy_loss").data().at(0), critic = losses.at("value_loss").data().at(0);
-        if (loss.numel() != 1 || !std::isfinite(loss.data().at(0)) || !std::isfinite(policy) || !std::isfinite(critic))
+        const float policy = losses.at("policy_loss").data().at(0);
+        const float critic = losses.at("value_loss").data().at(0);
+        if (loss.numel() != 1 || !std::isfinite(loss.data().at(0)) || !std::isfinite(policy) || !std::isfinite(critic)) {
             throw std::runtime_error("Non-finite source PPO loss");
+        }
         loss.backward();
         const double norm = optimizer.update(model, optimizer.learning_rate());
         return {optimizer.state().step, policy, critic, norm};
@@ -83,14 +92,17 @@ PpoResult ppo_update(Model& model, Optimizer& optimizer, const std::vector<PpoSt
     const Tensor zero = Tensor::zeros({}, backend);
     const Tensor upper = Tensor::from_data({}, {float(std::log1p(clip))}, backend);
     const Tensor lower = Tensor::from_data({}, {float(std::log1p(-clip))}, backend);
-    // Select the active side in log space before exponentiating. A negative
-    // advantage still penalizes arbitrarily large increases in probability.
+    const Tensor max_log_ratio = Tensor::from_data({}, {80.0f}, backend);
+    // Select the active side in log space before exponentiating. Bound extreme
+    // positive log-ratios on negative advantages below Float32 exp() overflow.
     const Tensor bounded = where(gt(advantage, zero), minimum(delta, upper),
-                                 where(lt(advantage, zero), maximum(delta, lower), zero));
+                                 where(lt(advantage, zero), minimum(maximum(delta, lower), max_log_ratio), zero));
     const Tensor policy_loss = mul(mean_all(mul(exp(bounded), advantage)), -1);
     Tensor value_loss = mean_all(pow(sub(value, Tensor::from_data({n}, targets, backend)), 2));
     Tensor loss = add(policy_loss, mul(value_loss, value_coefficient));
-    if (!std::isfinite(loss.data().front())) throw std::runtime_error("Non-finite PPO loss");
+    if (!std::isfinite(loss.data().front())) {
+        throw std::runtime_error("Non-finite PPO loss");
+    }
     loss.backward();
     const double norm = optimizer.update(model, optimizer.learning_rate());
     return {optimizer.state().step, policy_loss.data().front(), value_loss.data().front(), norm};

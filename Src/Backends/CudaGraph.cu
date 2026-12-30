@@ -9,14 +9,17 @@
 
 namespace elman {
 void dispatch_cuda(const std::string&, const BufferPtr&, const std::vector<BufferPtr>&, const KernelParams&);
-void prepare_cuda_graph_buffers(const std::vector<BufferPtr>&);
-void finish_cuda_graph_buffers(const std::vector<BufferPtr>&);
+void prepare_cuda_graph_buffers(const std::vector<BufferPtr>& read_buffers,
+                                const std::vector<BufferPtr>& write_buffers);
+void finish_cuda_graph_buffers(const std::vector<BufferPtr>& read_buffers,
+                               const std::vector<BufferPtr>& write_buffers);
 namespace {
 struct Command {
     std::string operation;
     BufferPtr output;
     std::vector<BufferPtr> inputs, workspace;
     KernelParams parameters;
+    std::function<void()> custom_launch;
 };
 thread_local std::vector<std::unique_ptr<Command>>* recording = nullptr;
 thread_local Command* current_command = nullptr;
@@ -49,14 +52,34 @@ BufferPtr replay_cuda_graph_workspace(size_t bytes) {
     return buffer;
 }
 void record_cuda_graph_workspace(const BufferPtr& buffer) {
-    if (recording && current_command) current_command->workspace.push_back(buffer);
+    if (recording && current_command) {
+        current_command->workspace.push_back(buffer);
+    }
+}
+void record_custom_cuda_command(const BufferPtr& output,
+                                const std::vector<BufferPtr>& inputs,
+                                const std::vector<BufferPtr>& workspace,
+                                std::function<void()> launch) {
+    if (!recording) {
+        return;
+    }
+    require(!current_command, "Nested CUDA dispatch cannot be recorded as an independent command");
+    std::unique_ptr<Command> command = std::make_unique<Command>();
+    command->operation = "custom";
+    command->output = output;
+    command->inputs = inputs;
+    command->workspace = workspace;
+    command->custom_launch = std::move(launch);
+    recording->push_back(std::move(command));
 }
 }
 struct CommandGraph::Impl {
     int device = current_device(Backend::CUDA);
     ExecutionStream stream{Backend::CUDA};
     std::vector<std::unique_ptr<Command>> commands;
-    std::vector<BufferPtr> buffers;
+    std::vector<BufferPtr> read_buffers;
+    std::vector<BufferPtr> write_buffers;
+    std::vector<BufferPtr> outputs;
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t executable = nullptr;
     size_t nodes = 0, bytes = 0;
@@ -71,7 +94,7 @@ struct CommandGraph::Impl {
 CommandGraph::CommandGraph() : impl_(std::make_unique<Impl>()) {}
 CommandGraph::~CommandGraph() = default;
 void CommandGraph::record(const std::function<void()>& forward) {
-    fusion::Policy eager(fusion::Options{});
+    fusion::Policy eager(fusion::Options{false, false});
     CommandGraph::Impl& s = *impl_;
     require(!s.recorded && !s.failed && !recording && !lowering, "CUDA graph recording is not reusable or nestable");
     DeviceScope owner(Backend::CUDA, s.device);
@@ -81,39 +104,66 @@ void CommandGraph::record(const std::function<void()>& forward) {
     catch (...) { recording = nullptr; current_command = nullptr; s.failed = true; throw; }
     recording = nullptr;
     require(!s.commands.empty(), "CUDA graph recording contains no native commands");
-    std::set<const Buffer*> seen;
-    LocalFunction retain{[&](const BufferPtr& buffer) {
-        if (!buffer) return;
+    std::set<const Buffer*> seen_writes;
+    std::set<const Buffer*> seen_all;
+    std::set<const Buffer*> seen_outputs;
+    LocalFunction retain_write{[&](const BufferPtr& buffer, bool is_output) {
+        if (!buffer) {
+            return;
+        }
         require(buffer->backend == Backend::CUDA && buffer->device_ordinal() == s.device, "CUDA graph has mixed devices");
-        if (seen.insert(&buffer->allocation()).second) {
-            s.buffers.push_back(buffer);
+        if (seen_writes.insert(&buffer->allocation()).second) {
+            s.write_buffers.push_back(buffer);
+        }
+        if (seen_all.insert(&buffer->allocation()).second) {
             s.bytes = checked_memory_add(s.bytes, buffer->allocation().bytes);
+        }
+        if (is_output && seen_outputs.insert(buffer.get()).second) {
+            s.outputs.push_back(buffer);
         }
     }};
     for (const std::unique_ptr<Command>& command : s.commands) {
-        retain(command->output);
-        for (const BufferPtr& input : command->inputs) retain(input);
-        for (const BufferPtr& scratch : command->workspace) retain(scratch);
+        retain_write(command->output, true);
+        for (const BufferPtr& scratch : command->workspace) {
+            retain_write(scratch, false);
+        }
+    }
+    for (const std::unique_ptr<Command>& command : s.commands) {
+        for (const BufferPtr& input : command->inputs) {
+            if (!input) {
+                continue;
+            }
+            require(input->backend == Backend::CUDA && input->device_ordinal() == s.device, "CUDA graph has mixed devices");
+            if (seen_all.insert(&input->allocation()).second) {
+                s.read_buffers.push_back(input);
+                s.bytes = checked_memory_add(s.bytes, input->allocation().bytes);
+            }
+        }
     }
     s.recorded = true;
 }
 void CommandGraph::compile() {
-    fusion::Policy eager(fusion::Options{});
+    fusion::Policy eager(fusion::Options{false, false});
     CommandGraph::Impl& s = *impl_;
     require(s.recorded && !s.failed && !s.executable, "CUDA graph is not ready for capture");
     DeviceScope owner(Backend::CUDA, s.device);
     StreamScope scope(s.stream, true, false);
     std::lock_guard<std::recursive_mutex> lock(cuda_submission_mutex());
     s.stream.synchronize();
-    prepare_cuda_graph_buffers(s.buffers);
+    prepare_cuda_graph_buffers(s.read_buffers, s.write_buffers);
     s.stream.synchronize();
     LoweringScope lowering_scope;
     check_cuda_execution(cudaStreamBeginCapture(current_cuda_stream(), cudaStreamCaptureModeThreadLocal), "Begin whole-model capture");
     try {
         for (const std::unique_ptr<Command>& command : s.commands) {
-            current_command = command.get(); workspace_index = 0;
-            dispatch_cuda(command->operation, command->output, command->inputs, command->parameters);
-            require(workspace_index == command->workspace.size(), "CUDA graph did not consume all recorded scratch");
+            current_command = command.get();
+            workspace_index = 0;
+            if (command->custom_launch) {
+                command->custom_launch();
+            } else {
+                dispatch_cuda(command->operation, command->output, command->inputs, command->parameters);
+                require(workspace_index == command->workspace.size(), "CUDA graph did not consume all recorded scratch");
+            }
         }
     } catch (...) {
         cudaStreamEndCapture(current_cuda_stream(), &s.graph);
@@ -128,16 +178,19 @@ void CommandGraph::compile() {
     } catch (...) { s.failed = true; throw; }
 }
 void CommandGraph::replay() {
-    fusion::Policy eager(fusion::Options{});
+    fusion::Policy eager(fusion::Options{false, false});
     CommandGraph::Impl& s = *impl_;
     require(s.executable && !s.failed, "CUDA graph is not executable");
     DeviceScope owner(Backend::CUDA, s.device);
     StreamScope scope(s.stream, true, false);
     std::lock_guard<std::recursive_mutex> lock(cuda_submission_mutex());
-    prepare_cuda_graph_buffers(s.buffers);
+    prepare_cuda_graph_buffers(s.read_buffers, s.write_buffers);
     try {
         check_cuda_execution(cudaGraphLaunch(s.executable, current_cuda_stream()), "Replay whole-model graph");
-        finish_cuda_graph_buffers(s.buffers);
+        finish_cuda_graph_buffers(s.read_buffers, s.write_buffers);
+        for (const BufferPtr& output : s.outputs) {
+            ++output->version;
+        }
     } catch (...) { s.failed = true; try { s.stream.synchronize(); } catch (...) {} throw; }
 }
 void CommandGraph::synchronize() const { impl_->stream.synchronize(); }

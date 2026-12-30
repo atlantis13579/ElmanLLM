@@ -181,6 +181,8 @@ find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     add_test(NAME source_path_case COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/CheckIncludeCase.py" "${PROJECT_SOURCE_DIR}")
+    add_test(NAME kernal_catalog_sync COMMAND "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/Tools/GenerateKernalCatalog.py" --check)
 endif()
 
 add_elman_test_target(elman_numerical_regressions NumericalRegressionTest.cpp)

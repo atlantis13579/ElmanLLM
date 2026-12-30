@@ -97,7 +97,6 @@ void connection(const HttpConnection& channel, HostedModel& hosted, const HttpOp
         } catch (...) {}
     }};
     try {
-        MemoryReservation body_memory(Backend::CPU, checked_memory_add(checked_memory_mul(options.body_bytes, 8), checked_memory_mul(options.header_bytes, 2)));
         HttpRequest request = channel.receive();
         head = request.method == "HEAD";
         const std::string_view target = request.target;
@@ -106,29 +105,39 @@ void connection(const HttpConnection& channel, HostedModel& hosted, const HttpOp
         const auto origin = request.headers.find("origin");
         const bool allow_origin = origin != request.headers.end() &&
             std::find(options.cors_origins.begin(), options.cors_origins.end(), origin->second) != options.cors_origins.end();
-        if (allow_origin) cors += "Access-Control-Allow-Origin: " + origin->second + "\r\n";
+        if (allow_origin) {
+            cors += "Access-Control-Allow-Origin: " + origin->second + "\r\n";
+        }
         if (request.method == "OPTIONS" && request.headers.count("access-control-request-method")) {
-            if (!allow_origin) throw ChatError(403, "origin_not_allowed", "This browser origin is not allowed");
+            if (!allow_origin) {
+                throw ChatError(403, "origin_not_allowed", "This browser origin is not allowed");
+            }
             send("HTTP/1.1 204 No Content\r\nConnection: close\r\n" + cors +
-                "Access-Control-Allow-Methods: GET, POST\r\nAccess-Control-Allow-Headers: Content-Type\r\n\r\n");
+                "Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n"
+                "Access-Control-Allow-Headers: Content-Type, Authorization\r\n\r\n");
             return;
         }
-        if (request.method == "GET") {
-            if (request.target == "/health") {
+        if (request.method == "GET" || head) {
+            if (path == "/health") {
                 Json::Object health{{"status", "ok"}, {"model", model},
                     {"model_type", chat_service ? "llm" : "diffusion"},
                     {"chat_text", chat_service && !chat_service->options().token_ids_only},
                     {"image_generation", image_service != nullptr}};
-                if (image_service) health.emplace("image_sampler", image_service->sampler());
-                send_json(200, std::move(health)); return;
+                if (image_service) {
+                    health.emplace("image_sampler", image_service->sampler());
+                }
+                send_json(200, std::move(health));
+                return;
             }
-            if (request.target == "/metrics") {
+            if (path == "/metrics") {
                 Backend backend = chat_service ? chat_service->options().backend : image_service->backend();
-                send_json(200, metrics(chat_service, backend, stats)); return;
+                send_json(200, metrics(chat_service, backend, stats));
+                return;
             }
-            if (chat_service && request.target == "/v1/models") {
+            if (chat_service && path == "/v1/models") {
                 Json entry = Json::Object{{"id", model}, {"object", "model"}, {"created", 0}, {"owned_by", "elman"}};
-                send_json(200, Json::Object{{"object", "list"}, {"data", Json::Array{entry}}}); return;
+                send_json(200, Json::Object{{"object", "list"}, {"data", Json::Array{entry}}});
+                return;
             }
             if (image_service && path == "/sdapi/v1/progress") {
                 const std::string_view query = separator == target.npos ? std::string_view{} : target.substr(separator + 1);
@@ -138,8 +147,9 @@ void connection(const HttpConnection& channel, HostedModel& hosted, const HttpOp
                 if (!cursor.empty()) {
                     const char* const end = cursor.data() + cursor.size();
                     const std::from_chars_result result = std::from_chars(cursor.data(), end, after_preview_step);
-                    if (result.ec != std::errc{} || result.ptr != end || after_preview_step < 0)
+                    if (result.ec != std::errc{} || result.ptr != end || after_preview_step < 0) {
                         throw ChatError(400, "invalid_preview_step", "after_preview_step must be a nonnegative integer");
+                    }
                 }
                 const std::string_view skip = progress_parameter(query, "skip_current_image");
                 send_json(200, image_service->progress(id, after_preview_step, skip == "true" || skip == "1"));
@@ -148,15 +158,23 @@ void connection(const HttpConnection& channel, HostedModel& hosted, const HttpOp
         }
         if (!web_root.empty() && (request.method == "GET" || head) &&
             path != "/health" && path != "/metrics" && path.substr(0, 4) != "/v1/" && path.substr(0, 7) != "/sdapi/" &&
-            send_http_file(channel, web_root, path, head)) return;
-        image_request = request.target == "/sdapi/v1/txt2img";
-        const bool chat_request = request.target == "/v1/chat/completions";
-        if (!(image_request && image_service) && !(chat_request && chat_service))
+            send_http_file(channel, web_root, path, head)) {
+            return;
+        }
+        image_request = path == "/sdapi/v1/txt2img";
+        const bool chat_request = path == "/v1/chat/completions";
+        if (!(image_request && image_service) && !(chat_request && chat_service)) {
             throw ChatError(404, "not_found", "This endpoint is unavailable for the loaded model");
-        if (request.method != "POST") throw ChatError(405, "method_not_allowed", "This endpoint requires POST");
+        }
+        if (request.method != "POST") {
+            throw ChatError(405, "method_not_allowed", "This endpoint requires POST");
+        }
+        MemoryReservation body_memory(Backend::CPU,
+            checked_memory_add(checked_memory_mul(options.body_bytes, 8), checked_memory_mul(options.header_bytes, 2)));
         auto content_type = request.headers.find("content-type");
-        if (content_type == request.headers.end() || media_type(content_type->second) != "application/json")
+        if (content_type == request.headers.end() || media_type(content_type->second) != "application/json") {
             throw ChatError(415, "unsupported_media_type", "Content-Type must be application/json");
+        }
         Json body;
         try { utf16(request.body); body = Json::parse(request.body); }
         catch (const std::exception& error) { throw ChatError(400, "invalid_json", error.what()); }
@@ -203,9 +221,24 @@ void connection(const HttpConnection& channel, HostedModel& hosted, const HttpOp
         }};
         while (true) {
             check();
-            if (chat_service->stopped()) throw ConnectionClosed();
-            if (chat.stream) emit(chat.output->pop(std::chrono::milliseconds(10)));
-            else chat.generation.wait_for(std::chrono::milliseconds(10));
+            if (chat_service->stopped()) {
+                throw ConnectionClosed();
+            }
+            if (chat.stream) {
+                std::string combined = chat.output->pop(std::chrono::milliseconds(10));
+                if (!combined.empty()) {
+                    for (;;) {
+                        std::string more = chat.output->pop(std::chrono::milliseconds(0));
+                        if (more.empty()) {
+                            break;
+                        }
+                        combined += more;
+                    }
+                    emit(combined);
+                }
+            } else {
+                chat.generation.wait_for(std::chrono::milliseconds(10));
+            }
             if (!chat.generation.ready()) continue;
             if (chat.generation.error()) std::rethrow_exception(chat.generation.error());
             chat_finish_reason(chat.generation.result());

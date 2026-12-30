@@ -454,8 +454,14 @@ void dispatch_cuda(const std::string& op, const BufferPtr& output,
     throw;
   }
 }
-void prepare_cuda_graph_buffers(const std::vector<BufferPtr>& buffers) {
-  for (const BufferPtr& buffer : buffers) prepare_cuda_write(checked_cuda(buffer).access);
+void prepare_cuda_graph_buffers(const std::vector<BufferPtr>& read_buffers,
+                                const std::vector<BufferPtr>& write_buffers) {
+  for (const BufferPtr& buffer : write_buffers) {
+    prepare_cuda_write(checked_cuda(buffer).access);
+  }
+  for (const BufferPtr& buffer : read_buffers) {
+    prepare_cuda_read(checked_cuda(buffer).access);
+  }
 }
 void submit_fusion_cuda(const std::vector<BufferPtr>& inputs, const std::vector<BufferPtr>& outputs,
                         const std::function<void()>& launch) {
@@ -485,8 +491,14 @@ void submit_fusion_cuda(const std::vector<BufferPtr>& inputs, const std::vector<
     for (auto* value : writers) finish_cuda_write(value->access, event);
   } catch (...) { cudaStreamSynchronize(current_cuda_stream()); throw; }
 }
-void finish_cuda_graph_buffers(const std::vector<BufferPtr>& buffers) {
+void finish_cuda_graph_buffers(const std::vector<BufferPtr>& read_buffers,
+                               const std::vector<BufferPtr>& write_buffers) {
   const std::shared_ptr<CudaEventState> event = record_cuda_completion();
-  for (const BufferPtr& buffer : buffers) finish_cuda_write(checked_cuda(buffer).access, event);
+  for (const BufferPtr& buffer : read_buffers) {
+    finish_cuda_read(checked_cuda(buffer).access, event);
+  }
+  for (const BufferPtr& buffer : write_buffers) {
+    finish_cuda_write(checked_cuda(buffer).access, event);
+  }
 }
 } // namespace elman

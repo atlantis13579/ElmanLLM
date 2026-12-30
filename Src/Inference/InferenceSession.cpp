@@ -108,13 +108,19 @@ InferenceSession load_model_session(const std::string& model_path, const std::st
   DeviceScope owner(backend, device);
   const Json definition = read_model_definition(model_path);
   std::shared_ptr<Model> model = create_model(definition, backend);
-  load_inference_parameters(std::filesystem::u8path(checkpoint_path), *model, definition, backend);
-  if (auto graph = std::dynamic_pointer_cast<GraphModel>(model)) {
+  if (!checkpoint_path.empty()) {
+    load_inference_parameters(std::filesystem::u8path(checkpoint_path), *model, definition, backend);
+  } else if (!model->parameters().empty() || !model->checkpoint_buffers().empty()) {
+    throw std::invalid_argument("Built-in models require --checkpoint");
+  }
+  if (std::shared_ptr<GraphModel> graph = std::dynamic_pointer_cast<GraphModel>(model)) {
     std::map<std::string, TensorSpec> input_specs, output_specs;
-    for (const auto& port : graph->program().inputs)
+    for (const language::Port& port : graph->program().inputs) {
       input_specs.emplace(port.name, TensorSpec{port.dtype, port.shape});
-    for (const auto& port : graph->program().outputs)
+    }
+    for (const language::Port& port : graph->program().outputs) {
       output_specs.emplace(port.name, TensorSpec{port.dtype, port.shape});
+    }
     return InferenceSession(backend, device, std::move(input_specs), std::move(output_specs),
         [graph = std::move(graph)](const NamedTensors& inputs) { return graph->forward(inputs, false); });
   }

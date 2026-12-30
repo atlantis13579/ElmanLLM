@@ -203,10 +203,16 @@ struct GenerationSession::Impl {
             int32_t next=model.synchronize_token(select());
             result.ids.push_back(next);
             history.push_back(next);
-            if (on_token && !on_token(next)) finish("stop");
-            else if (cancelled.load()) finish("cancelled");
-            else if (std::find(options.eos_ids.begin(),options.eos_ids.end(),next)!=options.eos_ids.end()) finish("eos");
-            else if (int(result.ids.size())==count) finish("length");
+            const bool is_eos = std::find(options.eos_ids.begin(), options.eos_ids.end(), next) != options.eos_ids.end();
+            if (is_eos) {
+                finish("eos");
+            } else if (on_token && !on_token(next)) {
+                finish("stop");
+            } else if (cancelled.load()) {
+                finish("cancelled");
+            } else if (int(result.ids.size()) == count) {
+                finish("length");
+            }
         }
     }
     int advance(int budget) {

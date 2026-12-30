@@ -29,15 +29,12 @@ Environment builtins() {
     values["true"].constant = true;
     values["false"].constant = false;
     values["none"].constant = Json{};
-    for (const auto& type : all_dtypes())
+    for (const DType& type : all_dtypes()) {
         values[dtype_name(type)].constant = dtype_name(type);
-    for (const auto& item : std::map<std::string, std::string>{{"Float32", "float32"},
-                                                               {"Float16", "float16"},
-                                                               {"Float64", "float64"},
-                                                               {"Int32", "int32"},
-                                                               {"Int64", "int64"}}) {
-        values[item.first].constant = item.second;
     }
+#define ELMAN_DTYPE(symbol, name, kind, bits) values[#symbol].constant = name;
+#include "Core/DTypes.inc"
+#undef ELMAN_DTYPE
     return values;
 }
 
@@ -423,8 +420,7 @@ class Compiler {
                     b = emit("mul_scalar", {b.single(at)}, Json::Object{{"b", -1}}, 1, hint + "_neg", at);
                     return emit("add_scalar", {b.single(at)}, Json::Object{{"b", a.constant}}, 1, hint, at);
                 } else {
-                    b = emit("pow_scalar", {b.single(at)}, Json::Object{{"b", -1}}, 1, hint + "_reciprocal", at);
-                    return emit("mul_scalar", {b.single(at)}, Json::Object{{"b", a.constant}}, 1, hint, at);
+                    return emit("rdiv_scalar", {b.single(at)}, Json::Object{{"a", a.constant}}, 1, hint, at);
                 }
             }
             return emit(std::string(operation) + "_scalar", {a.single(at)}, Json::Object{{"b", b.constant}}, 1, hint,
@@ -472,36 +468,52 @@ class Compiler {
         const auto& spec = entries.at(name);
         const auto& ports = spec.at("inputs").array();
         std::map<size_t, std::vector<std::string>> operands;
+        std::set<size_t> explicit_none;
         Json::Object attributes;
         size_t positional = 0;
         for (size_t i = 0; i < args.size(); ++i) {
-            const auto& key = expr.keys[i];
+            const std::string& key = expr.keys[i];
             if (!key.empty() && spec.at("config").contains(key)) {
-                if (args[i].tensor())
+                if (args[i].tensor()) {
                     at.fail("Operator configuration must be constant: " + key);
+                }
                 attributes[key] = args[i].constant;
                 continue;
             }
             size_t index = positional;
             if (key.empty()) {
-                if (index >= ports.size())
+                if (index >= ports.size()) {
                     at.fail("Too many positional tensor operands: " + name);
-                if (!ports[index].bool_or("variadic", false))
+                }
+                if (!ports[index].bool_or("variadic", false)) {
                     ++positional;
+                }
             } else {
                 auto found = std::find_if(ports.begin(), ports.end(),
                                           [&](const Json& p) { return p.at("name").string() == key; });
-                if (found == ports.end())
+                if (found == ports.end()) {
                     at.fail("Unknown operator argument: " + name + "." + key);
+                }
                 index = static_cast<size_t>(found - ports.begin());
             }
-            if (!args[i].tensor())
+            if (!args[i].tensor() && args[i].constant.is_null() &&
+                ports[index].contains("default") && ports[index].at("default").is_null()) {
+                if (operands.count(index) || !explicit_none.insert(index).second) {
+                    at.fail("Duplicate tensor operand");
+                }
+                continue;
+            }
+            if (!args[i].tensor()) {
                 at.fail("Tensor operand required: " + name);
-            if (operands.count(index) && (!ports[index].bool_or("variadic", false) || !key.empty()))
+            }
+            if (explicit_none.count(index) ||
+                (operands.count(index) && (!ports[index].bool_or("variadic", false) || !key.empty()))) {
                 at.fail("Duplicate tensor operand");
-            if (!ports[index].bool_or("variadic", false) && args[i].tensors.size() != 1)
+            }
+            if (!ports[index].bool_or("variadic", false) && args[i].tensors.size() != 1) {
                 at.fail("Expected single tensor operand");
-            auto& values = operands[index];
+            }
+            std::vector<std::string>& values = operands[index];
             values.insert(values.end(), args[i].tensors.begin(), args[i].tensors.end());
         }
         std::vector<std::string> inputs;
@@ -557,16 +569,23 @@ class Compiler {
                 expr.location.fail("Duplicate function argument: " + arg.name);
             local[arg.name] = values[i];
         }
-        for (const auto& arg : function.arguments) {
+        for (const Argument& arg : function.arguments) {
+            const bool optional_none = arg.optional && evaluate(arg.fallback, owner.globals).constant.is_null();
             if (!supplied.count(arg.name)) {
-                if (!arg.optional)
+                if (!arg.optional) {
                     expr.location.fail("Missing function argument: " + arg.name);
+                }
                 local[arg.name] = evaluate(arg.fallback, local);
             }
-            if (!arg.type.kind.empty())
-                check_type(arg, local.at(arg.name), local);
-            else if (!local.at(arg.name).tensor())
+            const Value& current_val = local.at(arg.name);
+            if (optional_none && !current_val.tensor() && current_val.constant.is_null()) {
+                continue;
+            }
+            if (!arg.type.kind.empty()) {
+                check_type(arg, current_val, local);
+            } else if (!current_val.tensor()) {
                 arg.location.fail("Configuration parameters require explicit types");
+            }
         }
         stack_.push_back(identity);
         const auto prefix = unique(hint.empty() ? function.name : hint) + "__";

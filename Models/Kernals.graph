@@ -355,6 +355,9 @@ extern function prod(x: Tensor(["...before", "D", "...after"]), *, dim: int = -1
 extern function quick_gelu(value: Tensor(["...dims"]))
     -> (output: Tensor(["...dims"]));
 
+extern function rdiv_scalar(b: Tensor(["...dims"]), *, a: float)
+    -> (output: Tensor(["...dims"]));
+
 extern function real(x: Tensor(["...dims"]))
     -> (output: Tensor(["...dims"]));
 

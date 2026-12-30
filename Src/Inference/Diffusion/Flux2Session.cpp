@@ -20,15 +20,21 @@ InferenceSession load_decoder(const std::filesystem::path& root, Backend backend
   return flux2::load_vae_decoder(io::ComponentWeights(root / "vae", "diffusion_pytorch_model", backend, dtype));
 }
 
+flux2::Transformer load_flux_transformer(const std::filesystem::path& root, Backend backend, int device, DType dtype) {
+  DeviceScope owner(backend, device);
+  return flux2::Transformer(io::ComponentWeights(root, "flux-2-klein-4b", backend, dtype), flux2::Variant::Klein4B);
+}
+
 }  // namespace
 
 Flux2Session::Flux2Session(const std::filesystem::path& root, Backend backend, int device, DType dtype)
     : backend_(backend), device_(device), dtype_(dtype),
       tokenizer_((root / "tokenizer").u8string()), text_encoder_(root / "text_encoder", dtype),
-      // Keep the transformer weights in host memory and transfer each projection as needed.
-      transformer_(io::ComponentWeights(root, "flux-2-klein-4b", Backend::CPU, dtype), flux2::Variant::Klein4B),
+      transformer_(load_flux_transformer(root, backend, device, dtype)),
       vae_decoder_(load_decoder(root, backend, device, dtype)) {
-  if (tokenizer_.pad_id() < 0) throw std::invalid_argument("FLUX.2 Klein needs a tokenizer padding token");
+  if (tokenizer_.pad_id() < 0) {
+    throw std::invalid_argument("FLUX.2 Klein needs a tokenizer padding token");
+  }
 }
 
 StableDiffusionOutput Flux2Session::generate(const DiffusionInput& input, const DiffusionTrace& trace,
@@ -55,9 +61,21 @@ StableDiffusionOutput Flux2Session::generate(const DiffusionInput& input, const 
   if (trace) trace("initial_latent", noise);
 
   update(Stage::EncodingPrompt, 0);
-  std::vector<int32_t> tokens = tokenizer_.encode("<|im_start|>user\n" + input.prompt +
-                                  "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", false);
-  const uint64_t valid = std::min(tokens.size(), size_t(text_length));
+  const std::vector<int32_t> prefix_ids = tokenizer_.encode("<|im_start|>user\n", false);
+  const std::vector<int32_t> suffix_ids = tokenizer_.encode("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", false);
+  std::vector<int32_t> body_ids = tokenizer_.encode(input.prompt, false);
+  const size_t budget = text_length > prefix_ids.size() + suffix_ids.size()
+      ? text_length - prefix_ids.size() - suffix_ids.size()
+      : size_t(0);
+  if (body_ids.size() > budget) {
+    body_ids.resize(budget);
+  }
+  std::vector<int32_t> tokens;
+  tokens.reserve(text_length);
+  tokens.insert(tokens.end(), prefix_ids.begin(), prefix_ids.end());
+  tokens.insert(tokens.end(), body_ids.begin(), body_ids.end());
+  tokens.insert(tokens.end(), suffix_ids.begin(), suffix_ids.end());
+  const size_t valid = std::min(tokens.size(), size_t(text_length));
   tokens.resize(text_length, tokenizer_.pad_id());
   std::vector<int32_t> mask(text_length, 0);
   std::fill_n(mask.begin(), valid, 1);

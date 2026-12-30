@@ -9,8 +9,12 @@ namespace elman {
 namespace {
 
 std::filesystem::path asset_path(std::string_view path) {
-  if (path.empty() || path.front() != '/') return {};
-  if (path == "/") return "Index.html";
+  if (path.empty() || path.front() != '/') {
+    return {};
+  }
+  if (path == "/") {
+    return "index.html";
+  }
   std::string name;
   for (size_t i = 1; i < path.size(); ++i) {
     unsigned char byte = static_cast<unsigned char>(path[i]);
@@ -63,13 +67,23 @@ std::string_view asset_mime(const std::filesystem::path& file) {
 bool send_http_file(const HttpConnection& connection, const std::filesystem::path& root,
                     std::string_view path, bool head) {
   const std::filesystem::path relative = asset_path(path);
-  if (relative.empty()) return false;
+  if (relative.empty()) {
+    return false;
+  }
   std::error_code error;
-  const std::filesystem::path file = std::filesystem::canonical(root / relative, error);
-  if (error) return false;
-  const std::filesystem::path contained = file.lexically_relative(root);
+  const std::filesystem::path canonical_root = std::filesystem::canonical(root, error);
+  if (error) {
+    return false;
+  }
+  const std::filesystem::path file = std::filesystem::canonical(canonical_root / relative, error);
+  if (error) {
+    return false;
+  }
+  const std::filesystem::path contained = file.lexically_relative(canonical_root);
   if (contained.empty() || *contained.begin() == ".." ||
-      !std::filesystem::is_regular_file(file, error)) return false;
+      !std::filesystem::is_regular_file(file, error)) {
+    return false;
+  }
 
   std::ifstream stream(file, std::ios::binary | std::ios::ate);
   const std::streampos length = stream.tellg();

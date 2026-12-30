@@ -1,4 +1,5 @@
 #include "PolicyValueServer.h"
+#include "Core/Device.h"
 #include "Core/LocalFunction.h"
 
 #include <algorithm>
@@ -162,11 +163,13 @@ class PolicyValueService {
       throw std::invalid_argument("Unsupported protocol version");
     }
     std::string type = body.at("type").string();
-    bool predict = type == "predict", train = type == "train";
+    bool predict = type == "predict";
+    bool train = type == "train";
     std::lock_guard<std::mutex> guard(mutex_);
     if (type == "status") {
       return state();
     }
+    DeviceScope owner(backend_, model_->parameters().front().value.device());
     if (!predict && !train && type != "checkpoint" && type != "archive") {
       throw std::invalid_argument("Unknown policy-value message");
     }
@@ -337,9 +340,11 @@ void serve_policy_value(const Json& config, const std::filesystem::path& base,
               Clock::now() + std::chrono::milliseconds(options.read_timeout_ms);
           while (end == pending.npos) {
             char bytes[8192];
+            const Clock::time_point idle_deadline =
+                Clock::now() + std::chrono::milliseconds(std::max(options.read_timeout_ms, 300000));
             const uint64_t n = connection.read(
                 bytes, sizeof(bytes),
-                pending.empty() ? Clock::time_point::max() : deadline);
+                pending.empty() ? idle_deadline : deadline);
             if (pending.empty()) {
               deadline = Clock::now() +
                          std::chrono::milliseconds(options.read_timeout_ms);

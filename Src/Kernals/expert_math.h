@@ -15,6 +15,13 @@ ELMAN_EXPERT_HD inline float expert_log_sigmoid(float x) {
 // Keep the two terms separate until the caller subtracts the group cutoff.
 ELMAN_EXPERT_HD inline void expert_pair(const float* values, int width, bool raw, bool logistic,
                                         float& peak, float& correction) {
+    for (int i = 0; i < width; ++i) {
+        if (values[i] != values[i]) {
+            peak = values[i];
+            correction = 0.0f;
+            return;
+        }
+    }
     float hi = fmaxf(values[0], values[1]);
     float lo = fminf(values[0], values[1]);
     for (int i = 2; i < width; ++i) {
@@ -41,7 +48,7 @@ ELMAN_EXPERT_HD inline void expert_pair(const float* values, int width, bool raw
         hi = x;
     }
     peak = sign * hi;
-    correction = hi == -INFINITY ? 0.f : sign * log1pf(expf(lo - hi));
+    correction = (hi == -INFINITY || hi == INFINITY) ? 0.f : sign * log1pf(expf(lo - hi));
 }
 } // namespace elman
 #undef ELMAN_EXPERT_HD

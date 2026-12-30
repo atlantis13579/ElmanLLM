@@ -190,11 +190,16 @@ template <class T> void launch_float_scan(T* output, const T* input, int count, 
     check_scan(cudaGetLastError());
   } else if (inner == 1) {
     int rows = count / length, row_log = 0, length_log = 0;
-    while ((int64_t(1) << row_log) < rows) ++row_log;
-    while ((int64_t(1) << length_log) < length) ++length_log;
-    uint32_t balance = (9u + uint32_t(length_log) - uint32_t(row_log)) / 2u;
-    int logarithm = int(std::max(4u, std::min(9u, balance)));
-    int width = 1 << logarithm, block_rows = 512 / width;
+    while ((int64_t(1) << row_log) < rows) {
+      ++row_log;
+    }
+    while ((int64_t(1) << length_log) < length) {
+      ++length_log;
+    }
+    const int balance = (9 + length_log - row_log) / 2;
+    const int logarithm = std::max(4, std::min(9, balance));
+    const int width = 1 << logarithm;
+    const int block_rows = 512 / width;
     scan_rows<<<(unsigned(rows) + block_rows - 1) / block_rows, dim3(width, block_rows), 1024 * sizeof(T), current_cuda_stream()>>>(
         output, input, rows, length, logarithm, reverse);
   } else {

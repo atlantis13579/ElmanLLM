@@ -69,8 +69,24 @@ struct WhisperSession::Impl {
             }
             return result;
         };
-        suppressed = ids("suppress_ids"); suppressed_begin = ids("suppress_ids_begin"); language_ids = ids("lang_ids");
-        for (int id : {start, task, no_speech, no_timestamps}) suppressed.push_back(id);
+        suppressed = ids("suppress_ids");
+        suppressed_begin = ids("suppress_ids_begin");
+        language_ids = ids("lang_ids");
+        for (int id : {start, task, no_speech, no_timestamps}) {
+            suppressed.push_back(id);
+        }
+        for (int lang_id : language_ids) {
+            suppressed.push_back(lang_id);
+        }
+        for (const char* special_tag : {"<|translate|>", "<|startoflm|>", "<|startofprev|>"}) {
+            try {
+                const int tag_id = tokenizer.token(special_tag);
+                if (tag_id >= 0 && tag_id < model.config().vocabulary) {
+                    suppressed.push_back(tag_id);
+                }
+            } catch (const std::exception&) {
+            }
+        }
         if (config.contains("alignment_heads")) for (const Json& pair : config.at("alignment_heads").array()) {
             if (pair.array().size() != 2) throw std::invalid_argument("Invalid Whisper alignment head pair");
             const int layer = pair.array()[0].integer(), head = pair.array()[1].integer();
@@ -95,8 +111,13 @@ struct WhisperSession::Impl {
             const bool last_time = tokens.back() >= timestamp;
             const bool previous_time = tokens.size() < 2 || tokens[tokens.size() - 2] >= timestamp;
             if (last_time) {
-                if (previous_time) std::fill(logits.begin() + timestamp, logits.end(), excluded);
-                else std::fill(logits.begin(), logits.begin() + end, excluded);
+                if (previous_time) {
+                    std::fill(logits.begin() + timestamp, logits.end(), excluded);
+                } else {
+                    const float end_logit = logits[end];
+                    std::fill(logits.begin(), logits.begin() + timestamp, excluded);
+                    logits[end] = end_logit;
+                }
             }
             auto found = std::find_if(tokens.rbegin(), tokens.rend(), [&](int id) { return id >= timestamp; });
             if (found != tokens.rend()) {
@@ -157,10 +178,19 @@ struct WhisperSession::Impl {
             }
             std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.score > b.score; });
             active.clear();
-            for (auto& candidate : candidates) {
-                if (candidate.tokens.back() == tokenizer.end()) finished.push_back(std::move(candidate));
-                else if (active.size() < size_t(options.beam_size)) active.push_back(std::move(candidate));
-                if (active.size() == size_t(options.beam_size)) break;
+            size_t rank = 0;
+            for (Hypothesis& candidate : candidates) {
+                if (candidate.tokens.back() == tokenizer.end()) {
+                    if (rank < size_t(options.beam_size)) {
+                        finished.push_back(std::move(candidate));
+                    }
+                } else if (active.size() < size_t(options.beam_size)) {
+                    active.push_back(std::move(candidate));
+                }
+                ++rank;
+                if (active.size() == size_t(options.beam_size)) {
+                    break;
+                }
             }
             if (finished.size() >= size_t(options.beam_size)) break;
         }

@@ -23,8 +23,9 @@ __global__ void kernel_matmul_cuda(uint32_t* out, const uint32_t* a,
     if (kernel_integer(p.output_dtype())) {
       uint32_t integer_value = 0u;
       for (int k = 0; k < shared_size; ++k) {
-        integer_value += uint32_t(READ_INT_A(abase + row * shared_size + k)) *
-                         uint32_t(READ_INT_B(bbase + (transposed ? column * shared_size + k : k * columns + column)));
+        const int a_index = abase + (transposed_a ? k * rows + row : row * shared_size + k);
+        const int b_index = bbase + (transposed ? column * shared_size + k : k * columns + column);
+        integer_value += uint32_t(READ_INT_A(a_index)) * uint32_t(READ_INT_B(b_index));
       }
       WRITE_INT_OUTPUT(i, int(integer_value));
       return;

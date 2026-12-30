@@ -44,10 +44,14 @@ Qwen35Config Qwen35Config::from_gguf(const GgufFile& file) {
     require(c.hidden > 0 && c.intermediate > 0 && c.layers > 0 && c.layers <= 256 && c.heads > 0 && c.kv_heads > 0 &&
         c.max_positions > 0 && c.key_heads > 0 && c.value_heads > 0 && c.key_width > 0, "dimensions must be positive");
     const int inner = integer("ssm.inner_size");
-    require(inner > 0 && inner % c.value_heads == 0, "invalid recurrent value width"); c.value_width = inner / c.value_heads;
-    require(c.hidden % c.heads == 0 && c.heads % c.kv_heads == 0 && c.value_heads % c.key_heads == 0 &&
-        integer("attention.key_length", c.head_dim()) == c.head_dim() && integer("attention.value_length", c.head_dim()) == c.head_dim(),
-        "unsupported attention head dimensions");
+    require(inner > 0 && inner % c.value_heads == 0, "invalid recurrent value width");
+    c.value_width = inner / c.value_heads;
+    require(c.hidden % c.heads == 0 && c.heads % c.kv_heads == 0 && c.value_heads % c.key_heads == 0,
+        "unsupported attention head counts");
+    const int key_len = integer("attention.key_length", c.hidden / c.heads);
+    const int val_len = integer("attention.value_length", key_len);
+    require(key_len > 0 && key_len == val_len, "unsupported attention head dimensions");
+    c.attention_head_dim = key_len;
     require(c.rotary_dimensions > 0 && c.rotary_dimensions % 2 == 0 && c.rotary_dimensions <= c.head_dim() &&
         c.convolution_kernel > 0 && c.convolution_kernel <= 64, "invalid rotary or convolution dimensions");
     c.rope_theta = float(file.numbers().at("qwen35.rope.freq_base"));
@@ -123,10 +127,11 @@ struct Qwen35::Impl {
                 layer.dt = dense(prefix + "ssm_dt.bias", {c.value_heads}, DType::Float32);
                 layer.recurrent_norm = dense(prefix + "ssm_norm.weight", {c.value_width}, DType::Float32);
             } else {
-                layer.query = projection(prefix + "attn_q.weight", 2 * c.hidden, c.hidden);
+                const int attn_width = c.heads * c.head_dim();
+                layer.query = projection(prefix + "attn_q.weight", 2 * attn_width, c.hidden);
                 layer.key = projection(prefix + "attn_k.weight", c.kv_heads * c.head_dim(), c.hidden);
                 layer.value = projection(prefix + "attn_v.weight", c.kv_heads * c.head_dim(), c.hidden);
-                layer.output = projection(prefix + "attn_output.weight", c.hidden, c.hidden);
+                layer.output = projection(prefix + "attn_output.weight", c.hidden, attn_width);
                 layer.query_norm = dense(prefix + "attn_q_norm.weight", {c.head_dim()}, DType::Float32);
                 layer.key_norm = dense(prefix + "attn_k_norm.weight", {c.head_dim()}, DType::Float32);
             }
@@ -159,6 +164,9 @@ DecoderOutput Qwen35::forward(const Tensor& input_ids, const Tensor& attention_m
     const auto& c = config();
     require(input_ids.shape().size() == 2 && input_ids.shape()[0] > 0 && input_ids.shape()[1] > 0 &&
         (input_ids.dtype() == DType::Int32 || input_ids.dtype() == DType::Int64), "token IDs must have shape [batch, time]");
+    if (past && past->length == 0 && past->layers.empty()) {
+        past = nullptr;
+    }
     const int batch = input_ids.shape()[0], time = input_ids.shape()[1], offset = past ? past->length : 0;
     require(offset >= 0 && offset <= c.max_positions && time <= c.max_positions - offset &&
         (!past || past->layers.size() == size_t(c.layers)), "invalid decoder context or cache");
@@ -237,10 +245,11 @@ DecoderOutput Qwen35::forward(const Tensor& input_ids, const Tensor& attention_m
                 v = detail::append_cache(previous->value, v, 2, offset, limit);
             }
             next = {k, v};
+            const int attn_width = c.heads * c.head_dim();
             const Tensor attention = tiled_attention(cast(q, DType::Float32), cast(k, DType::Float32), cast(v, DType::Float32),
                 Tensor::zeros({}, backend()), std::sqrt(c.head_dim()), 64, true, offset);
-            const Tensor gate = reshape(slice(projected, 3, c.head_dim(), 2 * c.head_dim()), {batch, time, c.hidden});
-            const Tensor joined = cast(reshape(transpose(attention, 1, 2), {batch, time, c.hidden}), dtype());
+            const Tensor gate = reshape(slice(projected, 3, c.head_dim(), 2 * c.head_dim()), {batch, time, attn_width});
+            const Tensor joined = cast(reshape(transpose(attention, 1, 2), {batch, time, attn_width}), dtype());
             attended = layer.output.linear(mul(joined, sigmoid(gate)), {}, workspace);
             emit("attention", attended);
         }

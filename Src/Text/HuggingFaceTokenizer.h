@@ -30,14 +30,18 @@ private:
     std::vector<std::string> decoded_;
     std::vector<bool> special_;
     std::vector<AddedToken> added_;
-    std::unique_ptr<UnicodeRegexSplit> splitter_;
+    std::vector<UnicodeRegexSplit> splitters_;
     bool add_bos_ = false, add_eos_ = false;
-    bool normalize_ = true, qwen35_chat_ = false;
+    bool normalize_ = true, qwen35_chat_ = false, chatml_chat_ = false;
     int32_t bos_ = -1, eos_ = -1, pad_ = -1;
     std::string bos_token_, chat_template_;
     std::vector<int32_t> stop_ids_;
     void import_gguf(const GgufFile& file);
     std::string render_qwen35_chat(const Json::Array& messages, bool generation) const;
+    std::vector<int32_t> encode_qwen35_chat(const Json::Array& messages, bool generation) const;
+    std::string render_chatml_chat(const Json::Array& messages, bool generation) const;
+    std::vector<int32_t> encode_chatml_chat(const Json::Array& messages, bool generation) const;
+    void encode_template_piece(const std::string& text, std::vector<int32_t>& result) const;
     void ordinary(const std::string& text, std::vector<int32_t>& result) const;
 };
 

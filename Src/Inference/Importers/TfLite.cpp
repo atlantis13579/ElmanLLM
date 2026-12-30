@@ -184,7 +184,9 @@ Lowered lower(int code, const Table& options, size_t input_count, DType output_d
         case 22:
             return {"Reshape", {{"allowzero", 1}, {"shape", input_count == 1 ?
                     array(options.vector(0, 4).integers()) : Json::Array{}}}};
-        case 25: return {"Softmax", {{"beta", double(options.number(0, 0))}}};
+        case 25: {
+            return {"Softmax", {{"beta", double(options.number(0, 1.0f))}}};
+        }
         case 28: return {"Tanh", {}};
         case 36:
             require(options.integer(1) == 0, "TFLite Gather requires batch_dims=0");

@@ -39,6 +39,11 @@ int socket_error() {
 bool would_block(int code) {
   return code == WSAEWOULDBLOCK || code == WSAEINTR;
 }
+bool transient_accept_error(int code, bool& resource_pressure) {
+  resource_pressure = (code == WSAEMFILE || code == WSAENOBUFS);
+  return resource_pressure || would_block(code) || code == WSAECONNRESET ||
+         code == WSAECONNABORTED || code == WSAENETDOWN;
+}
 void close_socket(NativeSocket value) {
   closesocket(value);
 }
@@ -62,6 +67,20 @@ int socket_error() {
 }
 bool would_block(int code) {
   return code == EWOULDBLOCK || code == EAGAIN || code == EINTR;
+}
+bool transient_accept_error(int code, bool& resource_pressure) {
+  resource_pressure = (code == EMFILE || code == ENFILE || code == ENOBUFS || code == ENOMEM);
+  if (resource_pressure || would_block(code) || code == ECONNABORTED || code == ECONNRESET ||
+      code == ENETDOWN || code == EHOSTDOWN || code == EHOSTUNREACH || code == ENETUNREACH ||
+      code == ENOPROTOOPT) {
+    return true;
+  }
+#ifdef EPROTO
+  if (code == EPROTO) {
+    return true;
+  }
+#endif
+  return false;
 }
 void close_socket(NativeSocket value) {
   close(value);
@@ -266,7 +285,12 @@ void listen_tcp(const TcpOptions& options, const std::string& scheme,
       }
       Socket accepted(accept(listener.get(), nullptr, nullptr));
       if (accepted.get() == invalid_socket) {
-        if (would_block(socket_error())) {
+        bool resource_pressure = false;
+        const int err = socket_error();
+        if (transient_accept_error(err, resource_pressure)) {
+          if (resource_pressure) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+          }
           continue;
         }
         throw std::runtime_error("TCP accept failed");

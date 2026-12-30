@@ -97,6 +97,8 @@ std::map<std::string, Method> methods(const std::map<std::string, std::string>& 
     for (const std::pair<const std::string, std::string>& entry : sources) {
         const std::string& path = entry.first;
         const std::string& source = entry.second;
+        require(path.size() > 3 && path.compare(path.size() - 3, 3, ".py") == 0,
+                "Invalid TorchScript source path: " + path);
         std::string package = path.substr(0, path.size() - 3);
         std::replace(package.begin(), package.end(), '/', '.');
         const std::vector<Line> statements = lines(source);

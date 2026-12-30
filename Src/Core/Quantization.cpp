@@ -1,4 +1,5 @@
 #include "Core/Quantization.h"
+#include "Core/Device.h"
 #include "Core/Graph.h"
 #include "Core/Autocast.h"
 #include "Core/TensorDispatch.h"
@@ -49,8 +50,9 @@ void QuantizedTensor::validate() const {
     require(is_arithmetic_float(scales_.dtype()), "Quantization scales require real floating storage");
     require(zero_points_.dtype() == DType::Int32 || zero_points_.dtype() == DType::Int64,
             "Quantization zero points require Int32 or Int64 storage");
-    require(codes_.backend() == scales_.backend() && codes_.backend() == zero_points_.backend(),
-            "Quantization metadata backend differs from its codes");
+    require(codes_.backend() == scales_.backend() && codes_.backend() == zero_points_.backend() &&
+            codes_.device() == scales_.device() && codes_.device() == zero_points_.device(),
+            "Quantization metadata backend or device differs from its codes");
     require(!codes_.requires_grad() && !scales_.requires_grad() && !zero_points_.requires_grad(),
             "Quantized values and metadata do not carry differentiable state");
     const Shape target = metadata_shape(codes_.shape(), group_size_);
@@ -77,6 +79,7 @@ void QuantizedTensor::validate() const {
 QuantizedTensor QuantizedTensor::quantize(const Tensor& input, DType dtype, const Tensor& scales,
                                           const Tensor& zero_points, int group_size) {
     require(is_arithmetic_float(input.dtype()), "Quantization requires real floating input");
+    DeviceScope owner(input.backend(), input.device());
     Tensor codes = allocate(input.shape(), dtype, input.backend());
     QuantizedTensor result(codes, scales, zero_points, group_size);
     dispatch_tensor_into("affine_quantize", codes, {input, scales, zero_points}, {group_size});
@@ -88,16 +91,18 @@ Tensor QuantizedTensor::dequantize(DType dtype) const {
     return dispatch_tensor("affine_dequantize", shape(), {codes_, scales_, zero_points_}, {group_size_}, dtype);
 }
 void QuantizedTensor::dequantize_into(const Tensor& output) const {
-    require(output.shape() == shape() && output.backend() == backend() && is_arithmetic_float(output.dtype()),
-            "Dequantization workspace shape, dtype or backend mismatch");
+    require(output.shape() == shape() && output.backend() == backend() &&
+            output.device() == codes_.device() && is_arithmetic_float(output.dtype()),
+            "Dequantization workspace shape, dtype, backend or device mismatch");
     require(!output.requires_grad(), "Dequantization cannot mutate differentiable workspace");
     validate();
     dispatch_tensor_into("affine_dequantize", output, {codes_, scales_, zero_points_}, {group_size_});
     ++output.node()->value->version;
 }
 Tensor QuantizedTensor::embedding(const Tensor& indices, DType dtype) const {
-    require(shape().size() == 2 && indices.backend() == backend() && is_arithmetic_float(dtype),
-            "Invalid quantized embedding shape, dtype or backend");
+    require(shape().size() == 2 && indices.backend() == backend() &&
+            indices.device() == codes_.device() && is_arithmetic_float(dtype),
+            "Invalid quantized embedding shape, dtype, backend or device");
     require(indices.dtype() == DType::Int32 || indices.dtype() == DType::Int64, "Quantized embedding indices require integers");
     validate();
     for (int64_t id : zero_values(indices)) require(id >= 0 && id < shape()[0], "Quantized embedding index out of range");
@@ -182,7 +187,8 @@ QuantizedTensor QuantizedTensor::concat_rows(const std::vector<QuantizedTensor>&
     int64_t zero = constant_zero ? zero_values(first.zero_points_)[0] : 0;
     for (const QuantizedTensor& value : values) {
         value.validate();
-        require(value.shape().size() == 2 && value.shape()[1] == first.shape()[1] && value.backend() == first.backend() &&
+        require(value.shape().size() == 2 && value.shape()[1] == first.shape()[1] &&
+                value.backend() == first.backend() && value.codes_.device() == first.codes_.device() &&
                 value.storage_dtype() == first.storage_dtype() && value.group_size_ == first.group_size_ &&
                 value.scales_.dtype() == first.scales_.dtype() && value.zero_points_.dtype() == first.zero_points_.dtype(),
                 "Quantized row concatenation metadata mismatch");

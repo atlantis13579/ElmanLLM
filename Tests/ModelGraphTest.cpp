@@ -4,6 +4,7 @@
 #include <iostream>
 #include <stdexcept>
 
+#include "Core/Autocast.h"
 #include "Fusion/Fusion.h"
 #include "IO/checkpoint.h"
 #include "Inference/InferenceSession.h"
@@ -386,6 +387,85 @@ void fusion_tests(Backend backend, const std::filesystem::path& directory) {
         check(after.compile_failures == before.compile_failures, "Fusion compilation failure");
     }
 }
+void graph_regression_tests(Backend backend, const std::filesystem::path& directory) {
+    // 1. PascalCase DType constants (BFloat16, Bool, etc.) and rdiv_scalar (scalar / tensor).
+    const Json dtype_and_rdiv = parse_model_definition(R"(
+        function main(x: Tensor([-1, 2], dtype = Float32)) -> (reciprocal: Tensor([-1, 2], dtype = Float32),
+                                                               positive: Tensor([-1, 2], dtype = Bool)) {
+            bf16 = cast(x, dtype = BFloat16);
+            restored = cast(bf16, dtype = Float32);
+            inv = 2.0 / restored;
+            mask = gt(restored, zeros(shape = [1, 2], dtype = Float32));
+            return inv, mask;
+        }
+    )");
+    std::unique_ptr<Model> rdiv_model = create_model(dtype_and_rdiv, backend);
+    GraphModel* rdiv_graph = dynamic_cast<GraphModel*>(rdiv_model.get());
+    Tensor x_in = Tensor::from_data({1, 2}, {-2.0f, 4.0f}, backend, true);
+    nn::TensorMap rdiv_outputs = rdiv_graph->forward({{"x", x_in}}, true);
+    std::vector<float> rdiv_values = rdiv_outputs.at("reciprocal").data();
+    check(std::abs(rdiv_values[0] - (-1.0f)) < 1e-5f && std::abs(rdiv_values[1] - 0.5f) < 1e-5f,
+          "rdiv_scalar handles negative denominators accurately");
+    check(rdiv_outputs.at("positive").dtype() == DType::Bool, "PascalCase Bool dtype supported");
+    sum_all(rdiv_outputs.at("reciprocal")).backward();
+    std::vector<float> rdiv_grad = x_in.grad();
+    check(std::abs(rdiv_grad[0] - (-0.5f)) < 1e-4f && std::abs(rdiv_grad[1] - (-0.125f)) < 1e-4f,
+          "rdiv_scalar backward gradient");
+
+    // 2. Explicit = none optional tensor operands in native ops and user functions.
+    const Json optional_none_def = parse_model_definition(R"(
+        function project(x, weight, bias = none) {
+            return linear(x, weight, bias = bias);
+        }
+        function main(x: Tensor([-1, 2])) -> Tensor([-1, 2]) {
+            w = Parameter(shape = [2, 2], initializer = "ones");
+            a = linear(x, w, none);
+            b = project(x, w);
+            c = project(x, w, bias = none);
+            return a + b + c;
+        }
+    )");
+    std::unique_ptr<Model> none_model = create_model(optional_none_def, backend);
+    Tensor none_out = none_model->forward(Tensor::from_data({1, 2}, {1.0f, 2.0f}, backend), false);
+    check(none_out.data() == std::vector<float>({9.0f, 9.0f}),
+          "Explicit none accepted for optional tensor ports");
+
+    // 3. Autocast output port reconciliation during evaluation (training == false).
+    const Json autocast_def = parse_model_definition(R"(
+        function main(x: Tensor([-1, 2], dtype = Float32)) -> Tensor([-1, 2], dtype = Float32) {
+            return Linear(x, in_features = 2, out_features = 2);
+        }
+    )");
+    std::unique_ptr<Model> autocast_model = create_model(autocast_def, backend);
+    {
+        AutocastScope scope(DType::BFloat16);
+        Tensor eval_out = autocast_model->forward(Tensor::ones({1, 2}, backend), false);
+        check(eval_out.dtype() == DType::Float32, "Autocast eval output reconciled to Float32 port");
+    }
+
+    // 4. Parameterless .graph session without checkpoint, and parameterized .graph requiring checkpoint.
+    const std::filesystem::path stateless_path = directory / "stateless.graph";
+    write(stateless_path, R"(
+        function main(x: Tensor([-1, 2])) -> (doubled: Tensor([-1, 2])) {
+            return x * 2.0;
+        }
+    )");
+    InferenceSession stateless_session =
+        load_model_session(stateless_path.string(), "", backend, backend == Backend::CPU ? -1 : 0);
+    NamedTensors stateless_out = stateless_session.run({{"x", Tensor::from_data({1, 2}, {3.0f, -4.0f}, backend)}});
+    check(stateless_out.at("doubled").data() == std::vector<float>({6.0f, -8.0f}),
+          "Stateless .graph runs without checkpoint");
+
+    const std::filesystem::path stateful_path = directory / "stateful.graph";
+    write(stateful_path, R"(
+        function main(x: Tensor([-1, 2])) -> Tensor([-1, 2]) {
+            return Linear(x, in_features = 2, out_features = 2);
+        }
+    )");
+    rejects([&] {
+        load_model_session(stateful_path.string(), "", backend, backend == Backend::CPU ? -1 : 0);
+    }, "checkpoint");
+}
 } // namespace
 int main(int argc, char** argv) {
     try {
@@ -404,6 +484,7 @@ int main(int argc, char** argv) {
         graph_tests(backend, directory);
         function_tests(backend, directory);
         state_tests(backend, directory);
+        graph_regression_tests(backend, directory);
         fusion_tests(backend, directory);
         std::cout << "ElmanGraph parsing, types, imports, gradients, checkpoints and fusion passed\n";
         return 0;

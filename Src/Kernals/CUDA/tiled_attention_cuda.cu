@@ -61,11 +61,11 @@ __global__ void online_attention(Storage* out, const Storage* q, const Storage* 
         #pragma unroll
         for (int r = 0; r < rows_per_warp; ++r) {
             const int row = warp * rows_per_warp + r, query = first + row;
-            const int key = tile + lane;
             float score = -EL_INF;
             if (query < s.query_count && lane < count) {
                 float offset = 0;
                 if constexpr (masked) {
+                    const int key = tile + lane;
                     const size_t mask_base = size_t(head / s.head_count) * s.mask_stride[0] +
                                              size_t(head % s.head_count) * s.mask_stride[1];
                     offset = s.causal && int64_t(key) > int64_t(query) + s.causal_offset ?
@@ -106,9 +106,12 @@ __global__ void online_attention(Storage* out, const Storage* q, const Storage* 
         const int row = warp * rows_per_warp + r;
         if (first + row < s.query_count) {
             const size_t destination = query_base + row * head_width + lane;
+            const float denominator = total[r];
             #pragma unroll
-            for (int col = 0; col < head_width / lanes; ++col)
-                out[destination + col * lanes] = Storage(output[col][r] / total[r]);
+            for (int col = 0; col < head_width / lanes; ++col) {
+                const float normalized = denominator == 0.0f ? 0.0f : output[col][r] / denominator;
+                out[destination + col * lanes] = Storage(normalized);
+            }
         }
     }
 }

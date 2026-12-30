@@ -10,7 +10,7 @@ template <bool Maximum> __device__ float softmax_block_reduce(float value, float
   __syncthreads();
   if (lane == 0) shared[warp] = value;
   __syncthreads();
-  value = threadIdx.x < 32 ? shared[lane] : (Maximum ? -3.402823466e+38f : 0.0f);
+  value = threadIdx.x < 32 ? shared[lane] : (Maximum ? -EL_INF : 0.0f);
   if (warp == 0) {
     for (int offset = 16; offset; offset /= 2) {
       float other = __shfl_down_sync(0xffffffff, value, offset);
@@ -26,7 +26,7 @@ template <int Width, class Input> __global__ void softmax_large_rows(uint32_t* o
                                                        KernelParams p, int length, int path, Input read) {
   __shared__ float shared[32];
   int base = int(blockIdx.x) * length, thread = int(threadIdx.x);
-  float maximum = -3.402823466e+38f;
+  float maximum = -EL_INF;
   for (int j = thread; j < length; j += 1024) maximum = EL_MAX(maximum, read(a, b, p, base + j));
   maximum = softmax_block_reduce<true>(maximum, shared);
   float total = 0;

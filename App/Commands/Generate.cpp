@@ -193,9 +193,21 @@ int generate_command(int argc, char** argv) {
     if (std::filesystem::exists(generation_path)) {
         Json config = Json::read(generation_path.string());
         if (options.do_sample) {
-            if (!temperature_set) options.sampling.temperature = config.number_or("temperature", 1);
-            if (!top_k_set) options.sampling.top_k = config.int_or("top_k", 0);
-            if (!top_p_set) options.sampling.top_p = config.number_or("top_p", 1);
+            if (!temperature_set) {
+                const double configured_temp = config.number_or("temperature", 1);
+                if (configured_temp == 0.0) {
+                    options.do_sample = false;
+                    options.sampling.temperature = 1.0;
+                } else {
+                    options.sampling.temperature = configured_temp;
+                }
+            }
+            if (!top_k_set) {
+                options.sampling.top_k = config.int_or("top_k", 0);
+            }
+            if (!top_p_set) {
+                options.sampling.top_p = config.number_or("top_p", 1);
+            }
         }
         if (!penalty_set) {
             options.sampling.repetition_penalty = config.number_or("repetition_penalty", 1);

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -24,6 +25,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -58,30 +60,60 @@ struct Packet {
 class Channel {
  public:
   explicit Channel(int port) {
-    if (port < 1 || port > 65535) throw std::invalid_argument("Invalid PPO port");
-    socket_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (socket_ == invalid_socket) throw std::runtime_error("Cannot open PPO TCP socket");
+    if (port < 1 || port > 65535) {
+      throw std::invalid_argument("Invalid PPO port");
+    }
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(static_cast<uint16_t>(port));
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     for (int attempt = 0; attempt < 50; ++attempt) {
-      if (connect(socket_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0) return;
+      NativeSocket candidate = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      if (candidate == invalid_socket) {
+        throw std::runtime_error("Cannot open PPO TCP socket");
+      }
+      if (connect(candidate, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0) {
+        const int enabled = 1;
+        setsockopt(candidate, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&enabled), sizeof(enabled));
+#ifdef SO_NOSIGPIPE
+        setsockopt(candidate, SOL_SOCKET, SO_NOSIGPIPE, reinterpret_cast<const char*>(&enabled), sizeof(enabled));
+#endif
+        socket_ = candidate;
+        return;
+      }
+      close_socket(candidate);
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     throw std::runtime_error("Cannot connect to the Riemann PPO environment");
   }
-  ~Channel() { if (socket_ != invalid_socket) close_socket(socket_); }
+  ~Channel() {
+    if (socket_ != invalid_socket) {
+      close_socket(socket_);
+    }
+  }
   Channel(const Channel&) = delete;
 
   void send_packet(char type, const void* data = nullptr, uint32_t size = 0) {
-    if (size > 1024 * 1024) throw std::invalid_argument("PPO packet too large");
+    if (size > 1024 * 1024) {
+      throw std::invalid_argument("PPO packet too large");
+    }
     const std::array<unsigned char, 5> header{
         static_cast<unsigned char>(type), static_cast<unsigned char>(size),
         static_cast<unsigned char>(size >> 8), static_cast<unsigned char>(size >> 16),
         static_cast<unsigned char>(size >> 24)};
+    if (size <= 4096) {
+      std::array<unsigned char, 5 + 4096> combined{};
+      std::memcpy(combined.data(), header.data(), header.size());
+      if (size > 0) {
+        std::memcpy(combined.data() + header.size(), data, size);
+      }
+      send_all(combined.data(), header.size() + size);
+      return;
+    }
     send_all(header.data(), header.size());
-    if (size) send_all(data, size);
+    if (size) {
+      send_all(data, size);
+    }
   }
   Packet receive() {
     std::array<unsigned char, 5> header{};
@@ -108,8 +140,25 @@ class Channel {
   void send_all(const void* data, size_t count) {
     const char* bytes = static_cast<const char*>(data);
     while (count) {
+#ifdef MSG_NOSIGNAL
+      const ssize_t sent = send(socket_, bytes, count, MSG_NOSIGNAL);
+#else
       const int sent = send(socket_, bytes, static_cast<int>(count), 0);
-      if (sent <= 0) throw std::runtime_error("PPO connection closed while sending");
+#endif
+      if (sent < 0) {
+#ifdef _WIN32
+        if (WSAGetLastError() == WSAEINTR) {
+          continue;
+        }
+#else
+        if (errno == EINTR) {
+          continue;
+        }
+#endif
+      }
+      if (sent <= 0) {
+        throw std::runtime_error("PPO connection closed while sending");
+      }
       bytes += sent;
       count -= static_cast<size_t>(sent);
     }
@@ -118,7 +167,20 @@ class Channel {
     char* bytes = static_cast<char*>(data);
     while (count) {
       const int received = recv(socket_, bytes, static_cast<int>(count), 0);
-      if (received <= 0) throw std::runtime_error("PPO connection closed while receiving");
+      if (received < 0) {
+#ifdef _WIN32
+        if (WSAGetLastError() == WSAEINTR) {
+          continue;
+        }
+#else
+        if (errno == EINTR) {
+          continue;
+        }
+#endif
+      }
+      if (received <= 0) {
+        throw std::runtime_error("PPO connection closed while receiving");
+      }
       bytes += received;
       count -= static_cast<size_t>(received);
     }
@@ -233,7 +295,7 @@ int robotics_ppo_client(int port, const std::string& model_path, const std::stri
     channel.send_packet('W', current.data(), static_cast<uint32_t>(current.size() * sizeof(float)));
     if (channel.receive().type != 'A') throw std::runtime_error("PPO handshake rejected");
     Optimizer optimizer(Json::Object{{"optimizer", "adam"}, {"learning_rate", 0.00001},
-                                     {"clip_norm", 1.0}}, *model, true);
+                                     {"clip_grad_norm", 1.0}}, *model, true);
     std::vector<std::unique_ptr<RemoteEnvironment>> owned;
     std::vector<rl::PpoEnvironment*> environments;
     for (uint32_t id = 0; id < count; ++id) {

@@ -66,9 +66,15 @@ __global__ void rms_norm_rows_cuda(uint32_t* out, const uint32_t* a, const uint3
     }
   }
   __syncthreads();
-  for (int offset = 1; offset < 32; offset <<= 1) value += __shfl_down_sync(0xffffffff, value, offset);
-  if (lane == 0 && (!shared_row || warp == 0))
+  const int total_threads = width * int(blockDim.y);
+  const unsigned mask = total_threads < 32 ? ((1u << total_threads) - 1u) : 0xffffffffu;
+  const int lanes = width < 32 ? width : 32;
+  for (int offset = 1; offset < lanes; offset <<= 1) {
+    value += __shfl_down_sync(mask, value, offset, lanes);
+  }
+  if (lane == 0 && (!shared_row || warp == 0)) {
     inverses[shared_row ? 0 : warp] = rsqrtf(__fadd_rn(__fmul_rn(value, factor), float_attribute(p, kernal_attr::normalization::kEpsilon)));
+  }
   __syncthreads();
   if (row < rows) {
     float inverse = inverses[shared_row ? 0 : warp];

@@ -94,15 +94,28 @@ Tensor sampling_scores(const Tensor& logits, const Tensor& history, const Sampli
             scores = where(cast(slice(present, 1, 0, width), DType::Bool), penalized, scores);
         }
     }
-    if (options.temperature != 1) scores = div(scores, wide ? options.temperature : double(float(options.temperature)));
-    if ((!options.top_k || options.top_k >= width) && options.top_p == 1) return scores;
+    if (options.temperature != 1) {
+        const double divisor = wide ? options.temperature
+                                    : std::max<double>(float(options.temperature), std::numeric_limits<float>::min());
+        scores = div(scores, divisor);
+    }
+    if ((!options.top_k || options.top_k >= width) && options.top_p == 1) {
+        return scores;
+    }
+    const Tensor negative_infinity = scalar(-std::numeric_limits<double>::infinity());
+    if (options.top_k && options.top_k < width) {
+        // Stable descending sort breaks ties in lowest-token-ID order, matching greedy_token.
+        std::pair<Tensor, Tensor> descending = sort(scores, 1, true);
+        const Tensor kept = slice(descending.first, 1, 0, options.top_k);
+        const Tensor dropped = expand(negative_infinity, {rows, width - options.top_k});
+        const Tensor masked_top_k = concat({kept, dropped}, 1);
+        scores = dispatch_tensor("sort_backward", scores.shape(), {masked_top_k, descending.second}, {1}, dtype);
+        if (options.top_p == 1) {
+            return scores;
+        }
+    }
     std::pair<Tensor, Tensor> ordered = sort(scores, 1);
     Tensor filtered = ordered.first;
-    Tensor negative_infinity = scalar(-std::numeric_limits<double>::infinity());
-    if (options.top_k && options.top_k < width) {
-        Tensor cutoff = slice(filtered, 1, width - options.top_k, width - options.top_k + 1);
-        filtered = where(lt(filtered, cutoff), negative_infinity, filtered);
-    }
     if (options.top_p < 1) {
         Tensor cumulative = cumsum(softmax(filtered, 1), 1);
         Tensor cutoff = scalar(1 - options.top_p);
@@ -138,7 +151,35 @@ std::vector<int32_t> categorical_sample_double(const Tensor& weights, const std:
 }
 std::vector<int32_t> sample_tokens(const Tensor& logits, const Tensor& history,
                                  const SamplingOptions& options, SamplingRng& rng) {
-    Tensor probabilities = softmax(sampling_scores(logits, history, options), 1);
+    Tensor scores = sampling_scores(logits, history, options);
+    if (options.temperature < 1.0) {
+        const bool wide = scores.dtype() == DType::Float64;
+        bool has_pos_inf = false;
+        if (wide) {
+            for (double v : max(scores, 1).double_data()) {
+                if (v == std::numeric_limits<double>::infinity()) {
+                    has_pos_inf = true;
+                }
+            }
+        } else {
+            for (float v : max(scores, 1).data()) {
+                if (v == std::numeric_limits<float>::infinity()) {
+                    has_pos_inf = true;
+                }
+            }
+        }
+        if (has_pos_inf) {
+            SamplingOptions unit_temp = options;
+            unit_temp.temperature = 1.0;
+            const Tensor unscaled = sampling_scores(logits, history, unit_temp);
+            const Tensor shifted = sub(unscaled, max(unscaled, 1, true));
+            const double divisor = wide
+                ? std::max(options.temperature, std::numeric_limits<double>::min())
+                : std::max<double>(float(options.temperature), std::numeric_limits<float>::min());
+            scores = div(shifted, divisor);
+        }
+    }
+    Tensor probabilities = softmax(scores, 1);
     if (probabilities.dtype() == DType::Float64) {
         std::vector<double> uniforms(probabilities.shape()[0]);
         for (double& value : uniforms) value = rng.next_double();

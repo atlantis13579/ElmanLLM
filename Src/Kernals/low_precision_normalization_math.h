@@ -68,6 +68,9 @@ ELMAN_LOW_NORM_HD inline float low_norm_round(float value, const LowNormLayout& 
 }
 #ifndef __CUDACC__
 inline void low_cpu_merge_moments(int added, float mean_added, float variance_added, int& count, float& mean, float& variance) {
+    if (!added) {
+        return;
+    }
     const int combined = count + added;
     const float ratio = combined ? float(added) / float(combined) : 0.f;
     const float difference = mean_added - mean;

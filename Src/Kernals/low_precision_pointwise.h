@@ -4,7 +4,7 @@
 namespace elman {
 enum class LowPrecisionPointwise {
     None, Add, Sub, Mul, Div, Pow, Maximum, Minimum, Eq, Ne, Gt, Ge, Lt, Le,
-    LogicalAnd, LogicalOr, LogicalNot, Sqrt, Rsqrt, Exp, Log, Sin, Cos, Abs, Sign,
+    LogicalAnd, LogicalOr, LogicalNot, Sqrt, Rsqrt, Exp, Log, Sin, Cos, Tanh, Abs, Sign,
     Relu, Silu, Gelu, LeakyRelu, Where
 };
 #ifdef __CUDACC__
@@ -45,6 +45,7 @@ inline LowPrecisionPointwise low_precision_pointwise_operation(const std::string
     ELMAN_LOW_PRECISION_OP("log", Log);
     ELMAN_LOW_PRECISION_OP("sin", Sin);
     ELMAN_LOW_PRECISION_OP("cos", Cos);
+    ELMAN_LOW_PRECISION_OP("tanh", Tanh);
     ELMAN_LOW_PRECISION_OP("abs", Abs);
     ELMAN_LOW_PRECISION_OP("sign", Sign);
     ELMAN_LOW_PRECISION_OP("relu", Relu);
